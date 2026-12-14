@@ -1,0 +1,55 @@
+# Документация wind-tg
+
+Подключение в `.wnd`:
+
+```wind
+c.import <wind_tg>
+```
+
+## Инициализация и опрос
+
+- `wtg_init(token)` - задать токен бота.
+- `wtg_set_parse_mode(mode)` - режим разметки (`"HTML"`, `"Markdown"`, `""`).
+- `wtg_poll(timeout_sec) -> int` - получить следующее обновление (`1` если есть, `0` если пусто).
+- `wtg_last_error() -> str` - текст последней ошибки API.
+- `wtg_get_me() -> str` - JSON с данными бота.
+
+## Данные текущего обновления
+
+- `wtg_chat_id() -> str`, `wtg_user_id() -> str`, `wtg_msg_id() -> str`
+- `wtg_text() -> str`, `wtg_username() -> str`, `wtg_first_name() -> str`, `wtg_chat_type() -> str`
+- `wtg_file_id() -> str` - `file_id` вложенного медиа.
+- `wtg_is_callback() -> int`, `wtg_callback_data() -> str`, `wtg_answer_callback(text) -> int`
+- `wtg_is_inline() -> int`, `wtg_inline_query() -> str`, `wtg_answer_inline(title, text) -> int`
+- `wtg_is_pre_checkout() -> int`, `wtg_answer_pre_checkout(ok) -> int`
+
+## Сообщения и медиа
+
+- `wtg_send(chat_id, text)`, `wtg_reply(text)`, `wtg_reply_to(chat_id, msg_id, text)`
+- `wtg_edit(chat_id, msg_id, text)`, `wtg_edit_caption(chat_id, msg_id, caption)`, `wtg_edit_kb(chat_id, msg_id)`
+- `wtg_delete(chat_id, msg_id)`, `wtg_forward(chat_id, from_chat_id, msg_id)`, `wtg_copy_message(chat_id, from_chat_id, msg_id)`
+- `wtg_send_photo(chat_id, photo, caption)`, `wtg_send_photo_file(chat_id, path, caption)`
+- `wtg_send_document(chat_id, doc, caption)`, `wtg_send_document_file(chat_id, path, caption)`
+- `wtg_send_audio(chat_id, audio, caption)`, `wtg_send_audio_file(chat_id, path, caption)`
+- `wtg_send_video(chat_id, video, caption)`, `wtg_send_video_file(chat_id, path, caption)`
+- `wtg_send_voice(chat_id, voice, caption)`, `wtg_send_voice_file(chat_id, path, caption)`
+- `wtg_send_animation(chat_id, anim, caption)`, `wtg_send_video_note(chat_id, video_note)`, `wtg_send_sticker(chat_id, sticker)`
+- `wtg_download_file(file_id, save_path) -> int`
+
+## Клавиатуры
+
+- Inline: `wtg_kb_clear()`, `wtg_kb_add(text, cb_data)`, `wtg_kb_add_url(text, url)`, `wtg_kb_row()`, `wtg_send_kb(chat_id, text)`, `wtg_reply_kb(text)`
+- Reply: `wtg_rkb_clear()`, `wtg_rkb_add(text)`, `wtg_rkb_row()`, `wtg_send_rkb(chat_id, text)`, `wtg_reply_kb_remove(chat_id, text)`
+
+## Чат, опросы, топики и webhook
+
+- `wtg_action(chat_id, action)`, `wtg_react(chat_id, msg_id, emoji)`, `wtg_delete_reactions(chat_id, msg_id)`
+- `wtg_send_dice(chat_id, emoji)`, `wtg_send_location(chat_id, lat, lon)`, `wtg_send_contact(chat_id, phone, first_name)`, `wtg_send_venue(chat_id, lat, lon, title, address)`
+- `wtg_send_poll(chat_id, question, opt1, opt2)`, `wtg_stop_poll(chat_id, msg_id)`
+- `wtg_pin(chat_id, msg_id)`, `wtg_unpin(chat_id, msg_id)`, `wtg_ban(chat_id, user_id)`, `wtg_unban(chat_id, user_id)`, `wtg_restrict_user(chat_id, user_id, can_send)`
+- `wtg_leave_chat(chat_id)`, `wtg_set_chat_title(chat_id, title)`, `wtg_set_chat_description(chat_id, desc)`, `wtg_get_chat_member_count(chat_id) -> int`
+- `wtg_get_chat(chat_id) -> str`, `wtg_get_chat_admins(chat_id) -> str`, `wtg_get_chat_member(chat_id, user_id) -> str`, `wtg_get_user_photos(user_id) -> str`
+- `wtg_create_topic(chat_id, name) -> int`, `wtg_send_topic(chat_id, thread_id, text)`
+- `wtg_send_invoice(chat_id, title, desc, payload, provider_token, currency, amount_cents)`
+- `wtg_set_command(cmd, desc)`, `wtg_clear_commands()`
+- `wtg_set_webhook(url)`, `wtg_delete_webhook()`, `wtg_get_webhook_info() -> str`

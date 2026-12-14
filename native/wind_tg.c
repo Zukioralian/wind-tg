@@ -1,0 +1,832 @@
+#include "wind_tg.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int wind_main(void);
+
+static char g_token[256] = {0};
+static char g_parse_mode[32] = {0};
+static long long g_offset = 0;
+
+static char g_chat_id[64] = {0};
+static char g_user_id[64] = {0};
+static char g_msg_id[64] = {0};
+static char g_text[4096] = {0};
+static char g_user[128] = {0};
+static char g_first_name[128] = {0};
+static char g_chat_type[32] = {0};
+static char g_last_err[512] = {0};
+static int  g_is_cb = 0;
+static char g_cb_id[128] = {0};
+static char g_cb_data[256] = {0};
+static char g_file_id[256] = {0};
+static int  g_is_inline = 0;
+static char g_inline_id[128] = {0};
+static char g_inline_q[512] = {0};
+static int  g_is_pre = 0;
+static char g_pre_id[128] = {0};
+
+/* Inline keyboard builder */
+static char g_kb_json[4096] = {0};
+static int  g_kb_has_btn = 0;
+static int  g_kb_has_row = 0;
+
+/* Reply keyboard builder */
+static char g_rkb_json[4096] = {0};
+static int  g_rkb_has_btn = 0;
+static int  g_rkb_has_row = 0;
+
+static int json_str(const char *json, const char *key, char *out, size_t out_sz);
+
+static int run_curl(const char *url, const char *post_json, char *out, size_t out_sz) {
+    char cmd[12288];
+    if (post_json) {
+        snprintf(cmd, sizeof cmd,
+                 "curl -sS --max-time 35 -X POST -H 'Content-Type: application/json' -d '%s' '%s'",
+                 post_json, url);
+    } else {
+        snprintf(cmd, sizeof cmd, "curl -sS --max-time 35 '%s'", url);
+    }
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 0;
+    size_t n = 0;
+    while (n + 1 < out_sz) {
+        size_t r = fread(out + n, 1, out_sz - 1 - n, fp);
+        if (r == 0) break;
+        n += r;
+    }
+    out[n] = '\0';
+    int ok = pclose(fp) == 0 ? 1 : 0;
+    if (ok && strstr(out, "\"ok\":false")) {
+        char desc[512];
+        if (json_str(out, "description", desc, sizeof desc))
+            snprintf(g_last_err, sizeof g_last_err, "%s", desc);
+        return 0;
+    }
+    if (ok) g_last_err[0] = '\0';
+    return ok;
+}
+
+static int run_curl_file(const char *url, const char *field, const char *chat_id,
+                         const char *path, const char *caption, char *out, size_t out_sz) {
+    char cmd[8192];
+    if (caption && caption[0]) {
+        snprintf(cmd, sizeof cmd,
+                 "curl -sS --max-time 60 -F 'chat_id=%s' -F '%s=@%s' -F 'caption=%s' '%s'",
+                 chat_id, field, path, caption, url);
+    } else {
+        snprintf(cmd, sizeof cmd,
+                 "curl -sS --max-time 60 -F 'chat_id=%s' -F '%s=@%s' '%s'",
+                 chat_id, field, path, url);
+    }
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 0;
+    size_t n = 0;
+    while (n + 1 < out_sz) {
+        size_t r = fread(out + n, 1, out_sz - 1 - n, fp);
+        if (r == 0) break;
+        n += r;
+    }
+    out[n] = '\0';
+    int ok = pclose(fp) == 0 ? 1 : 0;
+    if (ok && strstr(out, "\"ok\":false")) {
+        char desc[512];
+        if (json_str(out, "description", desc, sizeof desc))
+            snprintf(g_last_err, sizeof g_last_err, "%s", desc);
+        return 0;
+    }
+    if (ok) g_last_err[0] = '\0';
+    return ok;
+}
+
+static void json_escape(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 2 < dst_sz; i++) {
+        char c = src[i];
+        if (c == '"' || c == '\\' || c == '\'') continue;
+        if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
+        else dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
+static int json_str(const char *json, const char *key, char *out, size_t out_sz) {
+    char pat[128];
+    snprintf(pat, sizeof pat, "\"%s\":\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < out_sz) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') out[i++] = '\n';
+            else out[i++] = *p;
+            p++;
+        } else {
+            out[i++] = *p++;
+        }
+    }
+    out[i] = '\0';
+    return 1;
+}
+
+static long long json_int(const char *json, const char *key) {
+    char pat[128];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    return strtoll(p, NULL, 10);
+}
+
+void wtg_init(const char *token) {
+    if (token) snprintf(g_token, sizeof g_token, "%s", token);
+}
+
+void wtg_set_parse_mode(const char *mode) {
+    if (mode) snprintf(g_parse_mode, sizeof g_parse_mode, "%s", mode);
+    else g_parse_mode[0] = '\0';
+}
+
+int wtg_poll(int timeout_sec) {
+    if (!g_token[0]) return 0;
+    char url[512];
+    snprintf(url, sizeof url,
+             "https://api.telegram.org/bot%s/getUpdates?limit=1&timeout=%d&offset=%lld",
+             g_token, timeout_sec > 0 ? timeout_sec : 10, g_offset);
+    static char resp[65536];
+    if (!run_curl(url, NULL, resp, sizeof resp)) return 0;
+    long long uid = json_int(resp, "update_id");
+    if (uid <= 0) return 0;
+    g_offset = uid + 1;
+
+    const char *cb = strstr(resp, "\"callback_query\":");
+    g_is_cb = cb ? 1 : 0;
+    if (cb) {
+        json_str(cb, "id", g_cb_id, sizeof g_cb_id);
+        json_str(cb, "data", g_cb_data, sizeof g_cb_data);
+    } else {
+        g_cb_id[0] = '\0';
+        g_cb_data[0] = '\0';
+    }
+
+    const char *chat = strstr(resp, "\"chat\":");
+    long long cid = chat ? json_int(chat, "id") : 0;
+    snprintf(g_chat_id, sizeof g_chat_id, "%lld", cid);
+
+    const char *from = strstr(resp, "\"from\":");
+    long long fid = from ? json_int(from, "id") : 0;
+    snprintf(g_user_id, sizeof g_user_id, "%lld", fid);
+
+    long long mid = json_int(resp, "message_id");
+    snprintf(g_msg_id, sizeof g_msg_id, "%lld", mid);
+
+    if (!json_str(resp, "text", g_text, sizeof g_text)) g_text[0] = '\0';
+    if (!json_str(resp, "username", g_user, sizeof g_user)) g_user[0] = '\0';
+    if (!json_str(resp, "first_name", g_first_name, sizeof g_first_name)) g_first_name[0] = '\0';
+    if (!chat || !json_str(chat, "type", g_chat_type, sizeof g_chat_type)) g_chat_type[0] = '\0';
+    if (!json_str(resp, "file_id", g_file_id, sizeof g_file_id)) g_file_id[0] = '\0';
+
+    const char *iq = strstr(resp, "\"inline_query\":");
+    g_is_inline = iq ? 1 : 0;
+    if (iq) {
+        json_str(iq, "id", g_inline_id, sizeof g_inline_id);
+        json_str(iq, "query", g_inline_q, sizeof g_inline_q);
+    } else {
+        g_inline_id[0] = '\0';
+        g_inline_q[0] = '\0';
+    }
+
+    const char *pq = strstr(resp, "\"pre_checkout_query\":");
+    g_is_pre = pq ? 1 : 0;
+    if (pq) json_str(pq, "id", g_pre_id, sizeof g_pre_id);
+    else g_pre_id[0] = '\0';
+
+    return (cid != 0 || g_is_inline || g_is_pre) ? 1 : 0;
+}
+
+const char *wtg_chat_id(void)       { return g_chat_id; }
+const char *wtg_user_id(void)       { return g_user_id; }
+const char *wtg_text(void)          { return g_text; }
+const char *wtg_username(void)      { return g_user; }
+const char *wtg_first_name(void)    { return g_first_name; }
+const char *wtg_chat_type(void)     { return g_chat_type; }
+const char *wtg_msg_id(void)        { return g_msg_id; }
+const char *wtg_file_id(void)       { return g_file_id; }
+const char *wtg_last_error(void)    { return g_last_err; }
+int         wtg_is_callback(void)   { return g_is_cb; }
+const char *wtg_callback_data(void) { return g_cb_data; }
+int         wtg_is_inline(void)     { return g_is_inline; }
+const char *wtg_inline_query(void)  { return g_inline_q; }
+int         wtg_is_pre_checkout(void) { return g_is_pre; }
+
+int wtg_send(const char *chat_id, const char *text) {
+    if (!g_token[0] || !chat_id || !text) return 0;
+    char esc[4096], url[512], body[4608], resp[1024];
+    json_escape(text, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
+    if (g_parse_mode[0])
+        snprintf(body, sizeof body, "{\"chat_id\":%s,\"text\":\"%s\",\"parse_mode\":\"%s\"}", chat_id, esc, g_parse_mode);
+    else
+        snprintf(body, sizeof body, "{\"chat_id\":%s,\"text\":\"%s\"}", chat_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_reply(const char *text) {
+    return wtg_send(g_chat_id, text);
+}
+
+int wtg_reply_to(const char *chat_id, const char *msg_id, const char *text) {
+    if (!g_token[0] || !chat_id || !msg_id || !text) return 0;
+    char esc[4096], url[512], body[4608], resp[1024];
+    json_escape(text, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"reply_to_message_id\":%s,\"text\":\"%s\"}",
+             chat_id, msg_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_edit(const char *chat_id, const char *msg_id, const char *text) {
+    if (!g_token[0] || !chat_id || !msg_id || !text) return 0;
+    char esc[4096], url[512], body[4608], resp[1024];
+    json_escape(text, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/editMessageText", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_id\":%s,\"text\":\"%s\"}", chat_id, msg_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_edit_caption(const char *chat_id, const char *msg_id, const char *caption) {
+    if (!g_token[0] || !chat_id || !msg_id || !caption) return 0;
+    char esc[2048], url[512], body[2560], resp[1024];
+    json_escape(caption, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/editMessageCaption", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_id\":%s,\"caption\":\"%s\"}", chat_id, msg_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_edit_kb(const char *chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !msg_id) return 0;
+    char url[512], body[8192], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/editMessageReplyMarkup", g_token);
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"message_id\":%s,\"reply_markup\":{\"inline_keyboard\":[%s%s]}}",
+             chat_id, msg_id, g_kb_json, g_kb_has_row ? "]" : "");
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_delete(const char *chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !msg_id) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/deleteMessage", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_id\":%s}", chat_id, msg_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_forward(const char *chat_id, const char *from_chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !from_chat_id || !msg_id) return 0;
+    char url[512], body[512], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/forwardMessage", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"from_chat_id\":%s,\"message_id\":%s}",
+             chat_id, from_chat_id, msg_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_pin(const char *chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !msg_id) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/pinChatMessage", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_id\":%s}", chat_id, msg_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_unpin(const char *chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !msg_id) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/unpinChatMessage", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_id\":%s}", chat_id, msg_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_action(const char *chat_id, const char *action) {
+    if (!g_token[0] || !chat_id || !action) return 0;
+    char esc[128], url[512], body[512], resp[512];
+    json_escape(action, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendChatAction", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"action\":\"%s\"}", chat_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+static int send_media_url(const char *method, const char *field, const char *chat_id,
+                          const char *media, const char *caption) {
+    if (!g_token[0] || !chat_id || !media) return 0;
+    char esc_m[1024], esc_c[2048], url[512], body[4096], resp[1024];
+    json_escape(media, esc_m, sizeof esc_m);
+    json_escape(caption ? caption : "", esc_c, sizeof esc_c);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/%s", g_token, method);
+    if (caption)
+        snprintf(body, sizeof body, "{\"chat_id\":%s,\"%s\":\"%s\",\"caption\":\"%s\"}",
+                 chat_id, field, esc_m, esc_c);
+    else
+        snprintf(body, sizeof body, "{\"chat_id\":%s,\"%s\":\"%s\"}",
+                 chat_id, field, esc_m);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_send_photo(const char *chat_id, const char *photo, const char *caption) {
+    return send_media_url("sendPhoto", "photo", chat_id, photo, caption);
+}
+int wtg_send_photo_file(const char *chat_id, const char *path, const char *caption) {
+    if (!g_token[0] || !chat_id || !path) return 0;
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendPhoto", g_token);
+    return run_curl_file(url, "photo", chat_id, path, caption, resp, sizeof resp);
+}
+int wtg_send_document(const char *chat_id, const char *doc, const char *caption) {
+    return send_media_url("sendDocument", "document", chat_id, doc, caption);
+}
+int wtg_send_document_file(const char *chat_id, const char *path, const char *caption) {
+    if (!g_token[0] || !chat_id || !path) return 0;
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendDocument", g_token);
+    return run_curl_file(url, "document", chat_id, path, caption, resp, sizeof resp);
+}
+int wtg_send_audio(const char *chat_id, const char *audio, const char *caption) {
+    return send_media_url("sendAudio", "audio", chat_id, audio, caption);
+}
+int wtg_send_audio_file(const char *chat_id, const char *path, const char *caption) {
+    if (!g_token[0] || !chat_id || !path) return 0;
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendAudio", g_token);
+    return run_curl_file(url, "audio", chat_id, path, caption, resp, sizeof resp);
+}
+int wtg_send_video(const char *chat_id, const char *video, const char *caption) {
+    return send_media_url("sendVideo", "video", chat_id, video, caption);
+}
+int wtg_send_video_file(const char *chat_id, const char *path, const char *caption) {
+    if (!g_token[0] || !chat_id || !path) return 0;
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendVideo", g_token);
+    return run_curl_file(url, "video", chat_id, path, caption, resp, sizeof resp);
+}
+int wtg_send_voice(const char *chat_id, const char *voice, const char *caption) {
+    return send_media_url("sendVoice", "voice", chat_id, voice, caption);
+}
+int wtg_send_voice_file(const char *chat_id, const char *path, const char *caption) {
+    if (!g_token[0] || !chat_id || !path) return 0;
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendVoice", g_token);
+    return run_curl_file(url, "voice", chat_id, path, caption, resp, sizeof resp);
+}
+int wtg_send_sticker(const char *chat_id, const char *sticker) {
+    return send_media_url("sendSticker", "sticker", chat_id, sticker, NULL);
+}
+
+int wtg_copy_message(const char *chat_id, const char *from_chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !from_chat_id || !msg_id) return 0;
+    char url[512], body[512], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/copyMessage", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"from_chat_id\":%s,\"message_id\":%s}",
+             chat_id, from_chat_id, msg_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_send_location(const char *chat_id, double lat, double lon) {
+    if (!g_token[0] || !chat_id) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendLocation", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"latitude\":%f,\"longitude\":%f}", chat_id, lat, lon);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_send_poll(const char *chat_id, const char *question, const char *opt1, const char *opt2) {
+    if (!g_token[0] || !chat_id || !question || !opt1 || !opt2) return 0;
+    char eq[512], e1[256], e2[256], url[512], body[1536], resp[512];
+    json_escape(question, eq, sizeof eq);
+    json_escape(opt1, e1, sizeof e1);
+    json_escape(opt2, e2, sizeof e2);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendPoll", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"question\":\"%s\",\"options\":[\"%s\",\"%s\"]}",
+             chat_id, eq, e1, e2);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_ban(const char *chat_id, const char *user_id) {
+    if (!g_token[0] || !chat_id || !user_id) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/banChatMember", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"user_id\":%s}", chat_id, user_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_unban(const char *chat_id, const char *user_id) {
+    if (!g_token[0] || !chat_id || !user_id) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/unbanChatMember", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"user_id\":%s}", chat_id, user_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_set_command(const char *cmd, const char *desc) {
+    if (!g_token[0] || !cmd || !desc) return 0;
+    char ec[128], ed[256], url[512], body[512], resp[512];
+    json_escape(cmd, ec, sizeof ec);
+    json_escape(desc, ed, sizeof ed);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/setMyCommands", g_token);
+    snprintf(body, sizeof body, "{\"commands\":[{\"command\":\"%s\",\"description\":\"%s\"}]}", ec, ed);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_clear_commands(void) {
+    if (!g_token[0]) return 0;
+    char url[512], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/deleteMyCommands", g_token);
+    return run_curl(url, "{}", resp, sizeof resp);
+}
+
+const char *wtg_get_me(void) {
+    static char me_buf[1024];
+    me_buf[0] = '\0';
+    if (!g_token[0]) return me_buf;
+    char url[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getMe", g_token);
+    run_curl(url, NULL, me_buf, sizeof me_buf);
+    return me_buf;
+}
+
+int wtg_send_dice(const char *chat_id, const char *emoji) {
+    if (!g_token[0] || !chat_id) return 0;
+    char ee[32], url[512], body[256], resp[512];
+    json_escape(emoji ? emoji : "", ee, sizeof ee);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendDice", g_token);
+    if (ee[0]) snprintf(body, sizeof body, "{\"chat_id\":%s,\"emoji\":\"%s\"}", chat_id, ee);
+    else snprintf(body, sizeof body, "{\"chat_id\":%s}", chat_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_send_contact(const char *chat_id, const char *phone, const char *first_name) {
+    if (!g_token[0] || !chat_id || !phone || !first_name) return 0;
+    char ep[64], ef[128], url[512], body[512], resp[512];
+    json_escape(phone, ep, sizeof ep);
+    json_escape(first_name, ef, sizeof ef);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendContact", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"phone_number\":\"%s\",\"first_name\":\"%s\"}",
+             chat_id, ep, ef);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_send_venue(const char *chat_id, double lat, double lon, const char *title, const char *address) {
+    if (!g_token[0] || !chat_id || !title || !address) return 0;
+    char et[256], ea[256], url[512], body[1024], resp[512];
+    json_escape(title, et, sizeof et);
+    json_escape(address, ea, sizeof ea);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendVenue", g_token);
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"latitude\":%f,\"longitude\":%f,\"title\":\"%s\",\"address\":\"%s\"}",
+             chat_id, lat, lon, et, ea);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_leave_chat(const char *chat_id) {
+    if (!g_token[0] || !chat_id) return 0;
+    char url[512], body[128], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/leaveChat", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s}", chat_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_set_chat_title(const char *chat_id, const char *title) {
+    if (!g_token[0] || !chat_id || !title) return 0;
+    char et[256], url[512], body[512], resp[512];
+    json_escape(title, et, sizeof et);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/setChatTitle", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"title\":\"%s\"}", chat_id, et);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_set_chat_description(const char *chat_id, const char *desc) {
+    if (!g_token[0] || !chat_id || !desc) return 0;
+    char ed[512], url[512], body[768], resp[512];
+    json_escape(desc, ed, sizeof ed);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/setChatDescription", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"description\":\"%s\"}", chat_id, ed);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_get_chat_member_count(const char *chat_id) {
+    if (!g_token[0] || !chat_id) return 0;
+    char url[512], body[128], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getChatMemberCount", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s}", chat_id);
+    if (!run_curl(url, body, resp, sizeof resp)) return 0;
+    return (int)json_int(resp, "result");
+}
+
+int wtg_restrict_user(const char *chat_id, const char *user_id, int can_send) {
+    if (!g_token[0] || !chat_id || !user_id) return 0;
+    char url[512], body[512], resp[512];
+    const char *b = can_send ? "true" : "false";
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/restrictChatMember", g_token);
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"user_id\":%s,\"permissions\":{\"can_send_messages\":%s}}",
+             chat_id, user_id, b);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_reply_kb_remove(const char *chat_id, const char *text) {
+    if (!g_token[0] || !chat_id || !text) return 0;
+    char esc[2048], url[512], body[2560], resp[512];
+    json_escape(text, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"text\":\"%s\",\"reply_markup\":{\"remove_keyboard\":true}}",
+             chat_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_download_file(const char *file_id, const char *save_path) {
+    if (!g_token[0] || !file_id || !save_path) return 0;
+    char url[512], resp[1024], fpath[512], cmd[2048];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getFile?file_id=%s", g_token, file_id);
+    if (!run_curl(url, NULL, resp, sizeof resp)) return 0;
+    if (!json_str(resp, "file_path", fpath, sizeof fpath)) return 0;
+    snprintf(cmd, sizeof cmd, "curl -sS --max-time 60 -o '%s' 'https://api.telegram.org/file/bot%s/%s'",
+             save_path, g_token, fpath);
+    return system(cmd) == 0 ? 1 : 0;
+}
+
+int wtg_react(const char *chat_id, const char *msg_id, const char *emoji) {
+    if (!g_token[0] || !chat_id || !msg_id || !emoji) return 0;
+    char ee[32], url[512], body[512], resp[512];
+    json_escape(emoji, ee, sizeof ee);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/setMessageReaction", g_token);
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"message_id\":%s,\"reaction\":[{\"type\":\"emoji\",\"emoji\":\"%s\"}]}",
+             chat_id, msg_id, ee);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_create_topic(const char *chat_id, const char *name) {
+    if (!g_token[0] || !chat_id || !name) return 0;
+    char en[256], url[512], body[512], resp[512];
+    json_escape(name, en, sizeof en);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/createForumTopic", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"name\":\"%s\"}", chat_id, en);
+    if (!run_curl(url, body, resp, sizeof resp)) return 0;
+    return (int)json_int(resp, "message_thread_id");
+}
+
+int wtg_send_topic(const char *chat_id, const char *thread_id, const char *text) {
+    if (!g_token[0] || !chat_id || !thread_id || !text) return 0;
+    char esc[4096], url[512], body[4608], resp[1024];
+    json_escape(text, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_thread_id\":%s,\"text\":\"%s\"}",
+             chat_id, thread_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_answer_inline(const char *title, const char *text) {
+    if (!g_token[0] || !g_inline_id[0] || !title || !text) return 0;
+    char et[256], ex[2048], url[512], body[4096], resp[512];
+    json_escape(title, et, sizeof et);
+    json_escape(text, ex, sizeof ex);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/answerInlineQuery", g_token);
+    snprintf(body, sizeof body,
+             "{\"inline_query_id\":\"%s\",\"results\":[{\"type\":\"article\",\"id\":\"1\",\"title\":\"%s\",\"input_message_content\":{\"message_text\":\"%s\"}}]}",
+             g_inline_id, et, ex);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_send_invoice(const char *chat_id, const char *title, const char *desc,
+                     const char *payload, const char *provider_token,
+                     const char *currency, int amount_cents) {
+    if (!g_token[0] || !chat_id || !title || !desc || !payload || !provider_token || !currency) return 0;
+    char et[256], ed[512], ep[256], url[512], body[2048], resp[512];
+    json_escape(title, et, sizeof et);
+    json_escape(desc, ed, sizeof ed);
+    json_escape(payload, ep, sizeof ep);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendInvoice", g_token);
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"title\":\"%s\",\"description\":\"%s\",\"payload\":\"%s\",\"provider_token\":\"%s\",\"currency\":\"%s\",\"prices\":[{\"label\":\"%s\",\"amount\":%d}]}",
+             chat_id, et, ed, ep, provider_token, currency, et, amount_cents);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_answer_pre_checkout(int ok) {
+    if (!g_token[0] || !g_pre_id[0]) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/answerPreCheckoutQuery", g_token);
+    snprintf(body, sizeof body, "{\"pre_checkout_query_id\":\"%s\",\"ok\":%s}", g_pre_id, ok ? "true" : "false");
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_set_webhook(const char *wh_url) {
+    if (!g_token[0] || !wh_url) return 0;
+    char eu[512], url[512], body[768], resp[512];
+    json_escape(wh_url, eu, sizeof eu);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/setWebhook", g_token);
+    snprintf(body, sizeof body, "{\"url\":\"%s\"}", eu);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_delete_webhook(void) {
+    if (!g_token[0]) return 0;
+    char url[512], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/deleteWebhook", g_token);
+    return run_curl(url, "{}", resp, sizeof resp);
+}
+
+const char *wtg_get_webhook_info(void) {
+    static char wh_buf[2048];
+    wh_buf[0] = '\0';
+    if (!g_token[0]) return wh_buf;
+    char url[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getWebhookInfo", g_token);
+    run_curl(url, NULL, wh_buf, sizeof wh_buf);
+    return wh_buf;
+}
+
+const char *wtg_get_chat(const char *chat_id) {
+    static char chat_buf[4096];
+    chat_buf[0] = '\0';
+    if (!g_token[0] || !chat_id) return chat_buf;
+    char url[512], body[128];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getChat", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s}", chat_id);
+    run_curl(url, body, chat_buf, sizeof chat_buf);
+    return chat_buf;
+}
+
+const char *wtg_get_chat_admins(const char *chat_id) {
+    static char adm_buf[4096];
+    adm_buf[0] = '\0';
+    if (!g_token[0] || !chat_id) return adm_buf;
+    char url[512], body[128];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getChatAdministrators", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s}", chat_id);
+    run_curl(url, body, adm_buf, sizeof adm_buf);
+    return adm_buf;
+}
+
+const char *wtg_get_chat_member(const char *chat_id, const char *user_id) {
+    static char mem_buf[2048];
+    mem_buf[0] = '\0';
+    if (!g_token[0] || !chat_id || !user_id) return mem_buf;
+    char url[512], body[256];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getChatMember", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"user_id\":%s}", chat_id, user_id);
+    run_curl(url, body, mem_buf, sizeof mem_buf);
+    return mem_buf;
+}
+
+const char *wtg_get_user_photos(const char *user_id) {
+    static char ph_buf[4096];
+    ph_buf[0] = '\0';
+    if (!g_token[0] || !user_id) return ph_buf;
+    char url[512], body[128];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getUserProfilePhotos", g_token);
+    snprintf(body, sizeof body, "{\"user_id\":%s}", user_id);
+    run_curl(url, body, ph_buf, sizeof ph_buf);
+    return ph_buf;
+}
+
+int wtg_send_animation(const char *chat_id, const char *anim, const char *caption) {
+    return send_media_url("sendAnimation", "animation", chat_id, anim, caption);
+}
+
+int wtg_send_video_note(const char *chat_id, const char *video_note) {
+    return send_media_url("sendVideoNote", "video_note", chat_id, video_note, NULL);
+}
+
+int wtg_stop_poll(const char *chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !msg_id) return 0;
+    char url[512], body[256], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/stopPoll", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_id\":%s}", chat_id, msg_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_delete_reactions(const char *chat_id, const char *msg_id) {
+    if (!g_token[0] || !chat_id || !msg_id) return 0;
+    char url[512], body[256], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/setMessageReaction", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s,\"message_id\":%s,\"reaction\":[]}", chat_id, msg_id);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+void wtg_kb_clear(void) {
+    g_kb_json[0] = '\0';
+    g_kb_has_btn = 0;
+    g_kb_has_row = 0;
+}
+
+void wtg_kb_add(const char *text, const char *cb_data) {
+    if (!text || !cb_data) return;
+    char et[256], ec[256], btn[600];
+    json_escape(text, et, sizeof et);
+    json_escape(cb_data, ec, sizeof ec);
+    if (!g_kb_has_row) {
+        strcat(g_kb_json, "[");
+        g_kb_has_row = 1;
+    }
+    if (g_kb_has_btn) strcat(g_kb_json, ",");
+    snprintf(btn, sizeof btn, "{\"text\":\"%s\",\"callback_data\":\"%s\"}", et, ec);
+    strncat(g_kb_json, btn, sizeof g_kb_json - strlen(g_kb_json) - 1);
+    g_kb_has_btn = 1;
+}
+
+void wtg_kb_add_url(const char *text, const char *url_str) {
+    if (!text || !url_str) return;
+    char et[256], eu[512], btn[800];
+    json_escape(text, et, sizeof et);
+    json_escape(url_str, eu, sizeof eu);
+    if (!g_kb_has_row) {
+        strcat(g_kb_json, "[");
+        g_kb_has_row = 1;
+    }
+    if (g_kb_has_btn) strcat(g_kb_json, ",");
+    snprintf(btn, sizeof btn, "{\"text\":\"%s\",\"url\":\"%s\"}", et, eu);
+    strncat(g_kb_json, btn, sizeof g_kb_json - strlen(g_kb_json) - 1);
+    g_kb_has_btn = 1;
+}
+
+void wtg_kb_row(void) {
+    if (g_kb_has_row) {
+        strncat(g_kb_json, "],[", sizeof g_kb_json - strlen(g_kb_json) - 1);
+        g_kb_has_btn = 0;
+    }
+}
+
+int wtg_send_kb(const char *chat_id, const char *text) {
+    if (!g_token[0] || !chat_id || !text) return 0;
+    char esc[2048], url[512], body[8192], resp[1024];
+    json_escape(text, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
+    if (g_parse_mode[0]) {
+        snprintf(body, sizeof body,
+                 "{\"chat_id\":%s,\"text\":\"%s\",\"parse_mode\":\"%s\",\"reply_markup\":{\"inline_keyboard\":[%s%s]}}",
+                 chat_id, esc, g_parse_mode, g_kb_json, g_kb_has_row ? "]" : "");
+    } else {
+        snprintf(body, sizeof body,
+                 "{\"chat_id\":%s,\"text\":\"%s\",\"reply_markup\":{\"inline_keyboard\":[%s%s]}}",
+                 chat_id, esc, g_kb_json, g_kb_has_row ? "]" : "");
+    }
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_reply_kb(const char *text) {
+    return wtg_send_kb(g_chat_id, text);
+}
+
+int wtg_answer_callback(const char *text) {
+    if (!g_token[0] || !g_cb_id[0]) return 0;
+    char esc[512], url[512], body[1024], resp[512];
+    json_escape(text ? text : "", esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/answerCallbackQuery", g_token);
+    snprintf(body, sizeof body, "{\"callback_query_id\":\"%s\",\"text\":\"%s\"}", g_cb_id, esc);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+void wtg_rkb_clear(void) {
+    g_rkb_json[0] = '\0';
+    g_rkb_has_btn = 0;
+    g_rkb_has_row = 0;
+}
+
+void wtg_rkb_add(const char *text) {
+    if (!text) return;
+    char et[256], btn[300];
+    json_escape(text, et, sizeof et);
+    if (!g_rkb_has_row) {
+        strcat(g_rkb_json, "[");
+        g_rkb_has_row = 1;
+    }
+    if (g_rkb_has_btn) strcat(g_rkb_json, ",");
+    snprintf(btn, sizeof btn, "{\"text\":\"%s\"}", et);
+    strncat(g_rkb_json, btn, sizeof g_rkb_json - strlen(g_rkb_json) - 1);
+    g_rkb_has_btn = 1;
+}
+
+void wtg_rkb_row(void) {
+    if (g_rkb_has_row) {
+        strncat(g_rkb_json, "],[", sizeof g_rkb_json - strlen(g_rkb_json) - 1);
+        g_rkb_has_btn = 0;
+    }
+}
+
+int wtg_send_rkb(const char *chat_id, const char *text) {
+    if (!g_token[0] || !chat_id || !text) return 0;
+    char esc[2048], url[512], body[8192], resp[1024];
+    json_escape(text, esc, sizeof esc);
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"text\":\"%s\",\"reply_markup\":{\"keyboard\":[%s%s],\"resize_keyboard\":true}}",
+             chat_id, esc, g_rkb_json, g_rkb_has_row ? "]" : "");
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int main(void) {
+    return wind_main();
+}
