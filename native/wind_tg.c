@@ -827,6 +827,47 @@ int wtg_send_rkb(const char *chat_id, const char *text) {
     return run_curl(url, body, resp, sizeof resp);
 }
 
+const char *wtg_export_invite_link(const char *chat_id) {
+    static char link_buf[512];
+    link_buf[0] = '\0';
+    if (!g_token[0] || !chat_id) return link_buf;
+    char url[512], body[256], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/exportChatInviteLink", g_token);
+    snprintf(body, sizeof body, "{\"chat_id\":%s}", chat_id);
+    if (run_curl(url, body, resp, sizeof resp)) {
+        json_str(resp, "result", link_buf, sizeof link_buf);
+    }
+    return link_buf;
+}
+
+int wtg_promote_user(const char *chat_id, const char *user_id, int can_manage) {
+    if (!g_token[0] || !chat_id || !user_id) return 0;
+    char url[512], body[512], resp[512];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/promoteChatMember", g_token);
+    const char *flag = can_manage ? "true" : "false";
+    snprintf(body, sizeof body,
+             "{\"chat_id\":%s,\"user_id\":%s,\"can_manage_chat\":%s,\"can_delete_messages\":%s,\"can_invite_users\":%s,\"can_pin_messages\":%s}",
+             chat_id, user_id, flag, flag, flag, flag);
+    return run_curl(url, body, resp, sizeof resp);
+}
+
+int wtg_get_updates_count(void) {
+    if (!g_token[0]) return 0;
+    char url[512];
+    snprintf(url, sizeof url,
+             "https://api.telegram.org/bot%s/getUpdates?limit=100&timeout=0&offset=%lld",
+             g_token, g_offset);
+    static char resp[65536];
+    if (!run_curl(url, NULL, resp, sizeof resp)) return 0;
+    int count = 0;
+    const char *p = resp;
+    while ((p = strstr(p, "\"update_id\":")) != NULL) {
+        count++;
+        p += 12;
+    }
+    return count;
+}
+
 int main(void) {
     return wind_main();
 }

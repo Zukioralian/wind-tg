@@ -95,4 +95,8 @@ void        wtg_rkb_add(const char *text);
 void        wtg_rkb_row(void);
 int         wtg_send_rkb(const char *chat_id, const char *text);
 
+const char *wtg_export_invite_link(const char *chat_id);
+int         wtg_promote_user(const char *chat_id, const char *user_id, int can_manage);
+int         wtg_get_updates_count(void);
+
 #endif

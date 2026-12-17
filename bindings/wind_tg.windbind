@@ -89,3 +89,6 @@ func wtg_rkb_clear() -> void = wtg_rkb_clear
 func wtg_rkb_add(str.text borrow_cstr) -> void = wtg_rkb_add
 func wtg_rkb_row() -> void = wtg_rkb_row
 func wtg_send_rkb(str.chat_id borrow_cstr, str.text borrow_cstr) -> int = wtg_send_rkb
+func wtg_export_invite_link(str.chat_id borrow_cstr) -> str = wtg_export_invite_link copy_cstr
+func wtg_promote_user(str.chat_id borrow_cstr, str.user_id borrow_cstr, int.can_manage) -> int = wtg_promote_user
+func wtg_get_updates_count() -> int = wtg_get_updates_count

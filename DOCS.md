@@ -46,9 +46,9 @@ c.import <wind_tg>
 - `wtg_action(chat_id, action)`, `wtg_react(chat_id, msg_id, emoji)`, `wtg_delete_reactions(chat_id, msg_id)`
 - `wtg_send_dice(chat_id, emoji)`, `wtg_send_location(chat_id, lat, lon)`, `wtg_send_contact(chat_id, phone, first_name)`, `wtg_send_venue(chat_id, lat, lon, title, address)`
 - `wtg_send_poll(chat_id, question, opt1, opt2)`, `wtg_stop_poll(chat_id, msg_id)`
-- `wtg_pin(chat_id, msg_id)`, `wtg_unpin(chat_id, msg_id)`, `wtg_ban(chat_id, user_id)`, `wtg_unban(chat_id, user_id)`, `wtg_restrict_user(chat_id, user_id, can_send)`
-- `wtg_leave_chat(chat_id)`, `wtg_set_chat_title(chat_id, title)`, `wtg_set_chat_description(chat_id, desc)`, `wtg_get_chat_member_count(chat_id) -> int`
-- `wtg_get_chat(chat_id) -> str`, `wtg_get_chat_admins(chat_id) -> str`, `wtg_get_chat_member(chat_id, user_id) -> str`, `wtg_get_user_photos(user_id) -> str`
+- `wtg_pin(chat_id, msg_id)`, `wtg_unpin(chat_id, msg_id)`, `wtg_ban(chat_id, user_id)`, `wtg_unban(chat_id, user_id)`, `wtg_restrict_user(chat_id, user_id, can_send)`, `wtg_promote_user(chat_id, user_id, can_manage)`
+- `wtg_leave_chat(chat_id)`, `wtg_set_chat_title(chat_id, title)`, `wtg_set_chat_description(chat_id, desc)`, `wtg_get_chat_member_count(chat_id) -> int`, `wtg_export_invite_link(chat_id) -> str`
+- `wtg_get_chat(chat_id) -> str`, `wtg_get_chat_admins(chat_id) -> str`, `wtg_get_chat_member(chat_id, user_id) -> str`, `wtg_get_user_photos(user_id) -> str`, `wtg_get_updates_count() -> int`
 - `wtg_create_topic(chat_id, name) -> int`, `wtg_send_topic(chat_id, thread_id, text)`
 - `wtg_send_invoice(chat_id, title, desc, payload, provider_token, currency, amount_cents)`
 - `wtg_set_command(cmd, desc)`, `wtg_clear_commands()`
