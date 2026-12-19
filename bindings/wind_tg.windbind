@@ -4,6 +4,13 @@ link "wind_tg"
 func wtg_init(str.token borrow_cstr) -> void = wtg_init
 func wtg_set_parse_mode(str.mode borrow_cstr) -> void = wtg_set_parse_mode
 func wtg_poll(int.timeout_sec) -> int = wtg_poll
+func wtg_set_retries(int.n) -> void = wtg_set_retries
+func wtg_get_retries() -> int = wtg_get_retries
+func wtg_state_file(str.path borrow_cstr) -> void = wtg_state_file
+func wtg_save_offset() -> void = wtg_save_offset
+func wtg_offset() -> int = wtg_offset
+func wtg_offset_str() -> str = wtg_offset_str copy_cstr
+func wtg_set_offset(int.offset) -> void = wtg_set_offset
 
 func wtg_chat_id() -> str = wtg_chat_id copy_cstr
 func wtg_user_id() -> str = wtg_user_id copy_cstr
@@ -16,6 +23,9 @@ func wtg_file_id() -> str = wtg_file_id copy_cstr
 func wtg_last_error() -> str = wtg_last_error copy_cstr
 func wtg_is_callback() -> int = wtg_is_callback
 func wtg_callback_data() -> str = wtg_callback_data copy_cstr
+func wtg_cb_action() -> str = wtg_cb_action copy_cstr
+func wtg_cb_payload() -> str = wtg_cb_payload copy_cstr
+func wtg_cb_make(str.action borrow_cstr, str.payload borrow_cstr) -> str = wtg_cb_make copy_cstr
 func wtg_is_inline() -> int = wtg_is_inline
 func wtg_inline_query() -> str = wtg_inline_query copy_cstr
 func wtg_is_pre_checkout() -> int = wtg_is_pre_checkout
@@ -68,6 +78,7 @@ func wtg_send_invoice(str.chat_id borrow_cstr, str.title borrow_cstr, str.desc b
 func wtg_answer_pre_checkout(int.ok) -> int = wtg_answer_pre_checkout
 func wtg_set_webhook(str.url borrow_cstr) -> int = wtg_set_webhook
 func wtg_delete_webhook() -> int = wtg_delete_webhook
+func wtg_delete_webhook_pending(int.drop_pending) -> int = wtg_delete_webhook_pending
 func wtg_get_webhook_info() -> str = wtg_get_webhook_info copy_cstr
 func wtg_get_chat(str.chat_id borrow_cstr) -> str = wtg_get_chat copy_cstr
 func wtg_get_chat_admins(str.chat_id borrow_cstr) -> str = wtg_get_chat_admins copy_cstr

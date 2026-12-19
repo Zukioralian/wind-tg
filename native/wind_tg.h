@@ -4,6 +4,13 @@
 void        wtg_init(const char *token);
 void        wtg_set_parse_mode(const char *mode);
 int         wtg_poll(int timeout_sec);
+void        wtg_set_retries(int n);
+int         wtg_get_retries(void);
+void        wtg_state_file(const char *path);
+void        wtg_save_offset(void);
+long long   wtg_offset(void);
+const char *wtg_offset_str(void);
+void        wtg_set_offset(long long offset);
 
 const char *wtg_chat_id(void);
 const char *wtg_user_id(void);
@@ -16,6 +23,9 @@ const char *wtg_file_id(void);
 const char *wtg_last_error(void);
 int         wtg_is_callback(void);
 const char *wtg_callback_data(void);
+const char *wtg_cb_action(void);
+const char *wtg_cb_payload(void);
+const char *wtg_cb_make(const char *action, const char *payload);
 int         wtg_is_inline(void);
 const char *wtg_inline_query(void);
 int         wtg_is_pre_checkout(void);
@@ -70,6 +80,7 @@ int         wtg_send_invoice(const char *chat_id, const char *title, const char 
 int         wtg_answer_pre_checkout(int ok);
 int         wtg_set_webhook(const char *url);
 int         wtg_delete_webhook(void);
+int         wtg_delete_webhook_pending(int drop_pending);
 const char *wtg_get_webhook_info(void);
 const char *wtg_get_chat(const char *chat_id);
 const char *wtg_get_chat_admins(const char *chat_id);

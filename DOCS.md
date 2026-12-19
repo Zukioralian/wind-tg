@@ -10,7 +10,10 @@ c.import <wind_tg>
 
 - `wtg_init(token)` - задать токен бота.
 - `wtg_set_parse_mode(mode)` - режим разметки (`"HTML"`, `"Markdown"`, `""`).
-- `wtg_poll(timeout_sec) -> int` - получить следующее обновление (`1` если есть, `0` если пусто).
+- `wtg_poll(timeout_sec) -> int` - получить следующее обновление (`1` если есть, `0` если пусто или запрос не удался; текст ошибки в `wtg_last_error()`).
+- `wtg_set_retries(n)` / `wtg_get_retries() -> int` - сколько раз повторять запрос при 429 (`retry_after`) и сетевых сбоях соединения (коды curl 6, 7, 28, 52, 56). По умолчанию 2, пауза берётся из `retry_after` или растёт как 1, 2, 4 секунды, максимум 60.
+- `wtg_state_file(path)` - включить сохранение offset в файл и сразу подгрузить его. Пустой путь или NULL - стандартное место: `$XDG_STATE_HOME/wind-tg/offset`, иначе `~/.local/state/wind-tg/offset`. После каждого удачного `wtg_poll` offset пишется туда, так что после перезапуска старые обновления не придут повторно.
+- `wtg_save_offset()`, `wtg_offset() -> int`, `wtg_offset_str() -> str`, `wtg_set_offset(n)` - ручное управление позицией опроса. В `wtg_offset_str` число не обрезается до 32 бит.
 - `wtg_last_error() -> str` - текст последней ошибки API.
 - `wtg_get_me() -> str` - JSON с данными бота.
 
@@ -20,6 +23,13 @@ c.import <wind_tg>
 - `wtg_text() -> str`, `wtg_username() -> str`, `wtg_first_name() -> str`, `wtg_chat_type() -> str`
 - `wtg_file_id() -> str` - `file_id` вложенного медиа.
 - `wtg_is_callback() -> int`, `wtg_callback_data() -> str`, `wtg_answer_callback(text) -> int`
+- `wtg_cb_action() -> str` и `wtg_cb_payload() -> str` - `callback_data` вида `"action:payload"` разбивается по первому двоеточию, без двоеточия вся строка попадает в action. Хелпер для кнопок:
+  ```wind
+  tg.wtg_kb_add("Купить", tg.wtg_cb_make("buy", "42"))
+  ...
+  if tg.wtg_cb_action() == "buy" { ... }
+  ```
+- `wtg_cb_make(action, payload) -> str` - собрать `callback_data`; если в action есть `:`, возвращает пустую строку.
 - `wtg_is_inline() -> int`, `wtg_inline_query() -> str`, `wtg_answer_inline(title, text) -> int`
 - `wtg_is_pre_checkout() -> int`, `wtg_answer_pre_checkout(ok) -> int`
 
@@ -52,4 +62,4 @@ c.import <wind_tg>
 - `wtg_create_topic(chat_id, name) -> int`, `wtg_send_topic(chat_id, thread_id, text)`
 - `wtg_send_invoice(chat_id, title, desc, payload, provider_token, currency, amount_cents)`
 - `wtg_set_command(cmd, desc)`, `wtg_clear_commands()`
-- `wtg_set_webhook(url)`, `wtg_delete_webhook()`, `wtg_get_webhook_info() -> str`
+- `wtg_set_webhook(url)`, `wtg_delete_webhook()`, `wtg_delete_webhook_pending(drop_pending)`, `wtg_get_webhook_info() -> str`

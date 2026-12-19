@@ -1,0 +1,48 @@
+#include "wind_tg.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The library ships its own main() that calls wind_main(), so the test
+   provides wind_main() instead of main(). */
+int wind_main(void);
+
+static int fails = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { fails++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+int wind_main(void) {
+    /* Callback data helpers. */
+    CHECK(strcmp(wtg_cb_make("buy", "42"), "buy:42") == 0);
+    CHECK(strcmp(wtg_cb_make("a:b", "x"), "") == 0);
+    CHECK(strcmp(wtg_cb_make("menu", ""), "menu:") == 0);
+
+    /* Offset persistence: save, reset, load back. */
+    system("rm -rf /tmp/wtg_test");
+    wtg_state_file("/tmp/wtg_test/state/offset");
+    CHECK(wtg_offset() == 0);
+    wtg_set_offset(987654321LL);
+    wtg_save_offset();
+    wtg_set_offset(0);
+    CHECK(wtg_offset() == 0);
+    wtg_state_file("/tmp/wtg_test/state/offset");
+    CHECK(wtg_offset() == 987654321LL);
+    CHECK(strcmp(wtg_offset_str(), "987654321") == 0);
+    wtg_set_offset(-5);
+    CHECK(wtg_offset() == 0);
+
+    /* Retry setting is clamped. */
+    wtg_set_retries(-1);
+    CHECK(wtg_get_retries() == 0);
+    wtg_set_retries(5);
+    CHECK(wtg_get_retries() == 5);
+
+    if (fails) {
+        fprintf(stderr, "%d checks failed\n", fails);
+        return 1;
+    }
+    printf("all telegram helper checks passed\n");
+    return 0;
+}

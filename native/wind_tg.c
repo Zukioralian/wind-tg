@@ -2,12 +2,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 extern int wind_main(void);
 
 static char g_token[256] = {0};
 static char g_parse_mode[32] = {0};
 static long long g_offset = 0;
+static int       g_retries = 2;
+static char      g_state_path[1024] = {0};
 
 static char g_chat_id[64] = {0};
 static char g_user_id[64] = {0};
@@ -20,6 +25,8 @@ static char g_last_err[512] = {0};
 static int  g_is_cb = 0;
 static char g_cb_id[128] = {0};
 static char g_cb_data[256] = {0};
+static char g_cb_action[256] = {0};
+static char g_cb_payload[512] = {0};
 static char g_file_id[256] = {0};
 static int  g_is_inline = 0;
 static char g_inline_id[128] = {0};
@@ -38,13 +45,31 @@ static int  g_rkb_has_btn = 0;
 static int  g_rkb_has_row = 0;
 
 static int json_str(const char *json, const char *key, char *out, size_t out_sz);
+static long long json_int(const char *json, const char *key);
 
-static int run_curl(const char *url, const char *post_json, char *out, size_t out_sz) {
-    char cmd[12288];
+void wtg_save_offset(void);
+
+static void sh_escape(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 5 < dst_sz; i++) {
+        if (src[i] == '\'') {
+            memcpy(dst + j, "'\\''", 4);
+            j += 4;
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
+}
+
+static int exec_curl(const char *url, const char *post_json, char *out, size_t out_sz, int *status) {
+    char cmd[16384], ebody[8192];
+    *status = 0;
     if (post_json) {
+        sh_escape(post_json, ebody, sizeof ebody);
         snprintf(cmd, sizeof cmd,
                  "curl -sS --max-time 35 -X POST -H 'Content-Type: application/json' -d '%s' '%s'",
-                 post_json, url);
+                 ebody, url);
     } else {
         snprintf(cmd, sizeof cmd, "curl -sS --max-time 35 '%s'", url);
     }
@@ -57,28 +82,56 @@ static int run_curl(const char *url, const char *post_json, char *out, size_t ou
         n += r;
     }
     out[n] = '\0';
-    int ok = pclose(fp) == 0 ? 1 : 0;
-    if (ok && strstr(out, "\"ok\":false")) {
-        char desc[512];
-        if (json_str(out, "description", desc, sizeof desc))
+    int rc = pclose(fp);
+    if (rc >= 0 && WIFEXITED(rc)) *status = WEXITSTATUS(rc);
+    else *status = -1;
+    return *status == 0;
+}
+
+/* Retries 429 throttling and connection failures with a backoff. A
+   successful response is returned on the first attempt. */
+static int run_curl(const char *url, const char *post_json, char *out, size_t out_sz) {
+    for (int attempt = 0;; attempt++) {
+        int status = 0;
+        out[0] = '\0';
+        int ok = exec_curl(url, post_json, out, out_sz, &status);
+        int error_code = ok ? (int)json_int(out, "error_code") : 0;
+        if (ok && error_code == 0 && !strstr(out, "\"ok\":false")) {
+            g_last_err[0] = '\0';
+            return 1;
+        }
+
+        char desc[480];
+        if (json_str(out, "description", desc, sizeof desc) && desc[0])
             snprintf(g_last_err, sizeof g_last_err, "%s", desc);
-        return 0;
+        else if (!ok)
+            snprintf(g_last_err, sizeof g_last_err, "curl exited with %d", status);
+
+        int retry_after = (int)json_int(out, "retry_after");
+        int retryable = error_code == 429 ||
+                        status == 6 || status == 7 || status == 28 ||
+                        status == 52 || status == 56;
+        if (!retryable || attempt >= g_retries) return 0;
+
+        int wait = retry_after > 0 ? retry_after : (1 << attempt);
+        if (wait > 60) wait = 60;
+        sleep((unsigned)wait);
     }
-    if (ok) g_last_err[0] = '\0';
-    return ok;
 }
 
 static int run_curl_file(const char *url, const char *field, const char *chat_id,
                          const char *path, const char *caption, char *out, size_t out_sz) {
-    char cmd[8192];
+    char cmd[8192], ep[2048], ecap[2048];
+    sh_escape(path, ep, sizeof ep);
     if (caption && caption[0]) {
+        sh_escape(caption, ecap, sizeof ecap);
         snprintf(cmd, sizeof cmd,
                  "curl -sS --max-time 60 -F 'chat_id=%s' -F '%s=@%s' -F 'caption=%s' '%s'",
-                 chat_id, field, path, caption, url);
+                 chat_id, field, ep, ecap, url);
     } else {
         snprintf(cmd, sizeof cmd,
                  "curl -sS --max-time 60 -F 'chat_id=%s' -F '%s=@%s' '%s'",
-                 chat_id, field, path, url);
+                 chat_id, field, ep, url);
     }
     FILE *fp = popen(cmd, "r");
     if (!fp) return 0;
@@ -89,7 +142,8 @@ static int run_curl_file(const char *url, const char *field, const char *chat_id
         n += r;
     }
     out[n] = '\0';
-    int ok = pclose(fp) == 0 ? 1 : 0;
+    int rc = pclose(fp);
+    int ok = (rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0) ? 1 : 0;
     if (ok && strstr(out, "\"ok\":false")) {
         char desc[512];
         if (json_str(out, "description", desc, sizeof desc))
@@ -102,11 +156,16 @@ static int run_curl_file(const char *url, const char *field, const char *chat_id
 
 static void json_escape(const char *src, char *dst, size_t dst_sz) {
     size_t j = 0;
-    for (size_t i = 0; src && src[i] && j + 2 < dst_sz; i++) {
-        char c = src[i];
-        if (c == '"' || c == '\\' || c == '\'') continue;
-        if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
-        else dst[j++] = c;
+    for (size_t i = 0; src && src[i] && j + 7 < dst_sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
+        else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
+        else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
+        else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
+        else if (c == '\b') { dst[j++] = '\\'; dst[j++] = 'b'; }
+        else if (c == '\f') { dst[j++] = '\\'; dst[j++] = 'f'; }
+        else if (c < 0x20) j += (size_t)snprintf(dst + j, dst_sz - j, "\\u%04x", c);
+        else dst[j++] = (char)c;
     }
     dst[j] = '\0';
 }
@@ -161,6 +220,7 @@ int wtg_poll(int timeout_sec) {
     long long uid = json_int(resp, "update_id");
     if (uid <= 0) return 0;
     g_offset = uid + 1;
+    if (g_state_path[0]) wtg_save_offset();
 
     const char *cb = strstr(resp, "\"callback_query\":");
     g_is_cb = cb ? 1 : 0;
@@ -866,6 +926,115 @@ int wtg_get_updates_count(void) {
         p += 12;
     }
     return count;
+}
+
+void wtg_set_retries(int n) {
+    g_retries = n < 0 ? 0 : n;
+}
+
+int wtg_get_retries(void) {
+    return g_retries;
+}
+
+static void mkdir_parents(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+}
+
+static void default_state_path(char *buf, size_t sz) {
+    const char *xdg = getenv("XDG_STATE_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && xdg[0]) snprintf(buf, sz, "%s/wind-tg/offset", xdg);
+    else if (home && home[0]) snprintf(buf, sz, "%s/.local/state/wind-tg/offset", home);
+    else snprintf(buf, sz, ".wind-tg-offset");
+}
+
+/* Enables offset persistence. With a NULL or empty path the default
+   location under XDG_STATE_HOME (~/.local/state/wind-tg/offset) is used.
+   Loads the saved offset right away. */
+void wtg_state_file(const char *path) {
+    if (path && path[0]) snprintf(g_state_path, sizeof g_state_path, "%s", path);
+    else default_state_path(g_state_path, sizeof g_state_path);
+    FILE *f = fopen(g_state_path, "r");
+    if (!f) return;
+    long long v = 0;
+    if (fscanf(f, "%lld", &v) == 1 && v > 0) g_offset = v;
+    fclose(f);
+}
+
+void wtg_save_offset(void) {
+    if (!g_state_path[0]) return;
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", g_state_path);
+    mkdir_parents(g_state_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "%lld\n", g_offset);
+    fclose(f);
+    rename(tmp, g_state_path);
+}
+
+long long wtg_offset(void) {
+    return g_offset;
+}
+
+const char *wtg_offset_str(void) {
+    static char buf[32];
+    snprintf(buf, sizeof buf, "%lld", g_offset);
+    return buf;
+}
+
+void wtg_set_offset(long long offset) {
+    g_offset = offset > 0 ? offset : 0;
+}
+
+static void split_callback(void) {
+    g_cb_action[0] = '\0';
+    g_cb_payload[0] = '\0';
+    const char *colon = strchr(g_cb_data, ':');
+    if (!colon) {
+        snprintf(g_cb_action, sizeof g_cb_action, "%s", g_cb_data);
+        return;
+    }
+    size_t n = (size_t)(colon - g_cb_data);
+    if (n >= sizeof g_cb_action) n = sizeof g_cb_action - 1;
+    memcpy(g_cb_action, g_cb_data, n);
+    g_cb_action[n] = '\0';
+    snprintf(g_cb_payload, sizeof g_cb_payload, "%s", colon + 1);
+}
+
+const char *wtg_cb_action(void) {
+    split_callback();
+    return g_cb_action;
+}
+
+const char *wtg_cb_payload(void) {
+    split_callback();
+    return g_cb_payload;
+}
+
+/* Builds "action:payload" for wtg_kb_add. An action cannot contain ':'. */
+const char *wtg_cb_make(const char *action, const char *payload) {
+    static char buf[256];
+    if (!action || !payload) return "";
+    if (strchr(action, ':')) return "";
+    snprintf(buf, sizeof buf, "%s:%s", action, payload);
+    return buf;
+}
+
+int wtg_delete_webhook_pending(int drop_pending) {
+    if (!g_token[0]) return 0;
+    char url[512], resp[512], body[64];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/deleteWebhook", g_token);
+    snprintf(body, sizeof body, "{\"drop_pending_updates\":%s}", drop_pending ? "true" : "false");
+    return run_curl(url, body, resp, sizeof resp);
 }
 
 int main(void) {
