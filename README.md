@@ -32,4 +32,3 @@ wndpkg install --offline --local ../wind-tg/.build/package
 
 > [!NOTE]
 > Экспериментальный проект, может работать не стабильно.
-> created by gemini
