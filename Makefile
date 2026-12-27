@@ -1,7 +1,28 @@
+WIND ?= $(if $(wildcard ../bin/wind),../bin/wind,wind)
+WNDPKG ?= $(if $(wildcard ../bin/wndpkg),../bin/wndpkg,wndpkg)
 CFLAGS ?= -O2 -Wall -Wextra
 
-.PHONY: all test clean
-all: .build/libwind_tg.a
+.PHONY: all package check clean test
+all: package
+
+package: .build/package/wind.toml
+
+.build/package/wind.toml: bindings/wind.toml.in .build/libwind_tg.a native/wind_tg.h
+	mkdir -p .build/package/include .build/package/lib
+	cp native/wind_tg.h .build/package/include/
+	cp .build/libwind_tg.a .build/package/lib/
+	sed "s/@SHA256@/$$(sha256sum .build/libwind_tg.a | cut -d' ' -f1)/" $< > $@
+
+wind.lock: .build/package/wind.toml
+	@mkdir -p .build/env
+	# Keep wndpkg from resolving the previous lock in the parent project.
+	@touch .build/env/wind.toml
+	@rm -f .build/env/wind.lock
+	cd .build/env && $(if $(findstring /,$(WNDPKG)),$(abspath $(WNDPKG)),$(WNDPKG)) install --offline --local ../package
+	mv .build/env/wind.lock $@
+
+check: wind.lock
+	$(WIND) check check.wnd
 
 .build/libwind_tg.a: .build/wind_tg.o
 	$(AR) rcs $@ $^
@@ -13,8 +34,9 @@ all: .build/libwind_tg.a
 .build/test_tg: tests/test_tg.c .build/libwind_tg.a
 	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a -o $@
 
-test: .build/test_tg
+test: wind.lock .build/test_tg
+	$(WIND) run check.wnd
 	./.build/test_tg
 
 clean:
-	rm -rf .build
+	rm -rf .build wind.lock wind.lock.guard

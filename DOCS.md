@@ -3,7 +3,7 @@
 Подключение в `.wnd`:
 
 ```wind
-c.import <wind_tg>
+use wind_tg
 ```
 
 ## Инициализация и опрос
@@ -13,7 +13,7 @@ c.import <wind_tg>
 - `wtg_poll(timeout_sec) -> int` - получить следующее обновление (`1` если есть, `0` если пусто или запрос не удался; текст ошибки в `wtg_last_error()`).
 - `wtg_set_retries(n)` / `wtg_get_retries() -> int` - сколько раз повторять запрос при 429 (`retry_after`) и сетевых сбоях соединения (коды curl 6, 7, 28, 52, 56). По умолчанию 2, пауза берётся из `retry_after` или растёт как 1, 2, 4 секунды, максимум 60.
 - `wtg_state_file(path)` - включить сохранение offset в файл и сразу подгрузить его. Пустой путь или NULL - стандартное место: `$XDG_STATE_HOME/wind-tg/offset`, иначе `~/.local/state/wind-tg/offset`. После каждого удачного `wtg_poll` offset пишется туда, так что после перезапуска старые обновления не придут повторно.
-- `wtg_save_offset()`, `wtg_offset() -> int`, `wtg_offset_str() -> str`, `wtg_set_offset(n)` - ручное управление позицией опроса. В `wtg_offset_str` число не обрезается до 32 бит.
+- `wtg_save_offset()`, `wtg_offset() -> int`, `wtg_offset_str() -> str`, `wtg_set_offset(n)` - ручное управление позицией опроса. Если позиция больше 2147483647, `wtg_offset()` возвращает `-1`. Для полного значения используй `wtg_offset_str()`.
 - `wtg_last_error() -> str` - текст последней ошибки API.
 - `wtg_get_me() -> str` - JSON с данными бота.
 

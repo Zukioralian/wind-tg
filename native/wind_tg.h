@@ -11,6 +11,8 @@ void        wtg_save_offset(void);
 long long   wtg_offset(void);
 const char *wtg_offset_str(void);
 void        wtg_set_offset(long long offset);
+int         wtg_offset_int(void);
+void        wtg_set_offset_int(int offset);
 
 const char *wtg_chat_id(void);
 const char *wtg_user_id(void);

@@ -3,9 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The library ships its own main() that calls wind_main(), so the test
-   provides wind_main() instead of main(). */
-int wind_main(void);
 
 static int fails = 0;
 
@@ -13,7 +10,7 @@ static int fails = 0;
     if (!(cond)) { fails++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
 
-int wind_main(void) {
+int main(void) {
     /* Callback data helpers. */
     CHECK(strcmp(wtg_cb_make("buy", "42"), "buy:42") == 0);
     CHECK(strcmp(wtg_cb_make("a:b", "x"), "") == 0);
@@ -30,6 +27,12 @@ int wind_main(void) {
     wtg_state_file("/tmp/wtg_test/state/offset");
     CHECK(wtg_offset() == 987654321LL);
     CHECK(strcmp(wtg_offset_str(), "987654321") == 0);
+    CHECK(wtg_offset_int() == 987654321);
+    wtg_set_offset(4294967296LL);
+    CHECK(wtg_offset_int() == -1);
+    CHECK(strcmp(wtg_offset_str(), "4294967296") == 0);
+    wtg_set_offset_int(42);
+    CHECK(wtg_offset() == 42);
     wtg_set_offset(-5);
     CHECK(wtg_offset() == 0);
 

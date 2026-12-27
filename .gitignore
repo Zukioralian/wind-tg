@@ -1,2 +1,4 @@
 .build/
 /bot
+/wind.lock
+/wind.lock.guard

@@ -1,0 +1,6 @@
+use wind_tg
+
+wind_tg.wtg_set_offset(42)
+if wind_tg.wtg_offset() != 42 || wind_tg.wtg_offset_str() != "42" {
+    throw -> "offset round trip failed"
+}

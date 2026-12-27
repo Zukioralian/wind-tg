@@ -4,20 +4,29 @@
 
 ## Зависимости
 
-- `wind`, `gcc`, `make`, `curl`
+Сборка для Linux x86_64 с glibc:
+
+- Wind 4.0.0 (`wind`, `wndpkg`), `bubblewrap`, `binutils`
+- `gcc`, `make`, `curl`
 
 Проверка: `make test` (офлайн, без обращения к Telegram).
 
 ## Сборка
 
 ```sh
-make
+make check
+```
+
+`make` собирает пакет в `.build/package`. Чтобы подключить его к другому проекту, выполни из каталога того проекта:
+
+```sh
+wndpkg install --offline --local ../wind-tg/.build/package
 ```
 
 ## Что внутри
 
 - `native/wind_tg.h`, `native/wind_tg.c` - long-polling (`getUpdates`), отправка и редактирование сообщений, `parse_mode`, inline и reply-клавиатуры, `callback_query`, inline-режим, платежи, топики форумов, загрузка и скачивание файлов, реакции, опросы, модерация и webhook. Повторы при 429 и сетевых сбоях, сохранение offset в файл, хелперы для `callback_data`.
-- `bindings/wind_tg.windbind` - привязки для `c.import <wind_tg>`.
+- `bindings/wind.toml.in` - описание C-функций для `use wind_tg`.
 
 Подробное описание функций: [DOCS.md](DOCS.md).
 

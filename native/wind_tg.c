@@ -1,4 +1,5 @@
 #include "wind_tg.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,7 +7,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern int wind_main(void);
 
 static char g_token[256] = {0};
 static char g_parse_mode[32] = {0};
@@ -985,6 +985,15 @@ long long wtg_offset(void) {
     return g_offset;
 }
 
+/* Wind 4 FFI accepts C int, not long long. Use offset_str on overflow. */
+int wtg_offset_int(void) {
+    return g_offset > INT_MAX ? -1 : (int)g_offset;
+}
+
+void wtg_set_offset_int(int offset) {
+    wtg_set_offset(offset);
+}
+
 const char *wtg_offset_str(void) {
     static char buf[32];
     snprintf(buf, sizeof buf, "%lld", g_offset);
@@ -1035,8 +1044,4 @@ int wtg_delete_webhook_pending(int drop_pending) {
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/deleteWebhook", g_token);
     snprintf(body, sizeof body, "{\"drop_pending_updates\":%s}", drop_pending ? "true" : "false");
     return run_curl(url, body, resp, sizeof resp);
-}
-
-int main(void) {
-    return wind_main();
 }
