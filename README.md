@@ -1,3 +1,5 @@
+[English](README.en.md)
+
 # wind-tg
 
 Библиотека для телеграм-ботов на языке Wind через C-FFI и `curl`.
