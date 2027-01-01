@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -779,15 +780,42 @@ static long long json_result_int(const char *json, const char *key) {
     return j_as_int(v);
 }
 
+/* chat_id and friends are interpolated as JSON numbers, so they must
+   actually be numbers. Anything else is rejected before a request. */
+static int id_ok(const char *id) {
+    if (!id || !id[0]) return 0;
+    const char *p = id;
+    if (*p == '-') p++;
+    if (!*p) return 0;
+    size_t n = 0;
+    for (; *p; p++, n++)
+        if (*p < '0' || *p > '9') return 0;
+    return n <= 19;
+}
+
 void wtg_init(const char *token) {
-    if (token) snprintf(g_token, sizeof g_token, "%s", token);
+    g_token[0] = '\0';
+    if (token && token[0] && strlen(token) < sizeof g_token) {
+        int ok = 1;
+        for (const char *p = token; *p; p++) {
+            char c = *p;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-'))
+                ok = 0;
+        }
+        if (ok) snprintf(g_token, sizeof g_token, "%s", token);
+        else snprintf(g_last_err, sizeof g_last_err, "token has unexpected characters");
+    }
     queue_clear();
     g_last_delivered = 0;
 }
 
 void wtg_set_parse_mode(const char *mode) {
-    if (mode) snprintf(g_parse_mode, sizeof g_parse_mode, "%s", mode);
-    else g_parse_mode[0] = '\0';
+    if (mode && (strcmp(mode, "HTML") == 0 || strcmp(mode, "Markdown") == 0 ||
+                 strcmp(mode, "MarkdownV2") == 0))
+        snprintf(g_parse_mode, sizeof g_parse_mode, "%s", mode);
+    else
+        g_parse_mode[0] = '\0';
 }
 
 /* ---- update extraction ------------------------------------------------- */
@@ -1075,6 +1103,10 @@ const char *wtg_inline_query(void)  { return g_inline_q; }
 int         wtg_is_pre_checkout(void) { return g_is_pre; }
 
 int wtg_send(const char *chat_id, const char *text) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !text) return 0;
     char esc[4096], url[512], body[4608], resp[1024];
     json_escape(text, esc, sizeof esc);
@@ -1091,6 +1123,10 @@ int wtg_reply(const char *text) {
 }
 
 int wtg_reply_to(const char *chat_id, const char *msg_id, const char *text) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id || !text) return 0;
     char esc[4096], url[512], body[4608], resp[1024];
     json_escape(text, esc, sizeof esc);
@@ -1101,6 +1137,10 @@ int wtg_reply_to(const char *chat_id, const char *msg_id, const char *text) {
 }
 
 int wtg_edit(const char *chat_id, const char *msg_id, const char *text) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id || !text) return 0;
     char esc[4096], url[512], body[4608], resp[1024];
     json_escape(text, esc, sizeof esc);
@@ -1110,6 +1150,10 @@ int wtg_edit(const char *chat_id, const char *msg_id, const char *text) {
 }
 
 int wtg_edit_caption(const char *chat_id, const char *msg_id, const char *caption) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id || !caption) return 0;
     char esc[2048], url[512], body[2560], resp[1024];
     json_escape(caption, esc, sizeof esc);
@@ -1119,6 +1163,10 @@ int wtg_edit_caption(const char *chat_id, const char *msg_id, const char *captio
 }
 
 int wtg_edit_kb(const char *chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id) return 0;
     if (g_kb.overflow) {
         snprintf(g_last_err, sizeof g_last_err, "inline keyboard does not fit the builder");
@@ -1133,6 +1181,10 @@ int wtg_edit_kb(const char *chat_id, const char *msg_id) {
 }
 
 int wtg_delete(const char *chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id) return 0;
     char url[512], body[256], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/deleteMessage", g_token);
@@ -1141,6 +1193,10 @@ int wtg_delete(const char *chat_id, const char *msg_id) {
 }
 
 int wtg_forward(const char *chat_id, const char *from_chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(from_chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !from_chat_id || !msg_id) return 0;
     char url[512], body[512], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/forwardMessage", g_token);
@@ -1150,6 +1206,10 @@ int wtg_forward(const char *chat_id, const char *from_chat_id, const char *msg_i
 }
 
 int wtg_pin(const char *chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id) return 0;
     char url[512], body[256], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/pinChatMessage", g_token);
@@ -1158,6 +1218,10 @@ int wtg_pin(const char *chat_id, const char *msg_id) {
 }
 
 int wtg_unpin(const char *chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id) return 0;
     char url[512], body[256], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/unpinChatMessage", g_token);
@@ -1166,6 +1230,10 @@ int wtg_unpin(const char *chat_id, const char *msg_id) {
 }
 
 int wtg_action(const char *chat_id, const char *action) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !action) return 0;
     char esc[128], url[512], body[512], resp[512];
     json_escape(action, esc, sizeof esc);
@@ -1176,6 +1244,10 @@ int wtg_action(const char *chat_id, const char *action) {
 
 static int send_media_url(const char *method, const char *field, const char *chat_id,
                           const char *media, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !media) return 0;
     char esc_m[1024], esc_c[2048], url[512], body[4096], resp[1024];
     json_escape(media, esc_m, sizeof esc_m);
@@ -1191,55 +1263,103 @@ static int send_media_url(const char *method, const char *field, const char *cha
 }
 
 int wtg_send_photo(const char *chat_id, const char *photo, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendPhoto", "photo", chat_id, photo, caption);
 }
 int wtg_send_photo_file(const char *chat_id, const char *path, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !path) return 0;
     char url[512], resp[1024];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendPhoto", g_token);
     return run_curl_file(url, "photo", chat_id, path, caption, resp, sizeof resp);
 }
 int wtg_send_document(const char *chat_id, const char *doc, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendDocument", "document", chat_id, doc, caption);
 }
 int wtg_send_document_file(const char *chat_id, const char *path, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !path) return 0;
     char url[512], resp[1024];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendDocument", g_token);
     return run_curl_file(url, "document", chat_id, path, caption, resp, sizeof resp);
 }
 int wtg_send_audio(const char *chat_id, const char *audio, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendAudio", "audio", chat_id, audio, caption);
 }
 int wtg_send_audio_file(const char *chat_id, const char *path, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !path) return 0;
     char url[512], resp[1024];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendAudio", g_token);
     return run_curl_file(url, "audio", chat_id, path, caption, resp, sizeof resp);
 }
 int wtg_send_video(const char *chat_id, const char *video, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendVideo", "video", chat_id, video, caption);
 }
 int wtg_send_video_file(const char *chat_id, const char *path, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !path) return 0;
     char url[512], resp[1024];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendVideo", g_token);
     return run_curl_file(url, "video", chat_id, path, caption, resp, sizeof resp);
 }
 int wtg_send_voice(const char *chat_id, const char *voice, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendVoice", "voice", chat_id, voice, caption);
 }
 int wtg_send_voice_file(const char *chat_id, const char *path, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !path) return 0;
     char url[512], resp[1024];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendVoice", g_token);
     return run_curl_file(url, "voice", chat_id, path, caption, resp, sizeof resp);
 }
 int wtg_send_sticker(const char *chat_id, const char *sticker) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendSticker", "sticker", chat_id, sticker, NULL);
 }
 
 int wtg_copy_message(const char *chat_id, const char *from_chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(from_chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !from_chat_id || !msg_id) return 0;
     char url[512], body[512], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/copyMessage", g_token);
@@ -1249,6 +1369,11 @@ int wtg_copy_message(const char *chat_id, const char *from_chat_id, const char *
 }
 
 int wtg_send_location(const char *chat_id, double lat, double lon) {
+    if (!isfinite(lat) || !isfinite(lon)) return 0;
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id) return 0;
     char url[512], body[256], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendLocation", g_token);
@@ -1257,6 +1382,10 @@ int wtg_send_location(const char *chat_id, double lat, double lon) {
 }
 
 int wtg_send_poll(const char *chat_id, const char *question, const char *opt1, const char *opt2) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !question || !opt1 || !opt2) return 0;
     char eq[512], e1[256], e2[256], url[512], body[1536], resp[512];
     json_escape(question, eq, sizeof eq);
@@ -1269,6 +1398,10 @@ int wtg_send_poll(const char *chat_id, const char *question, const char *opt1, c
 }
 
 int wtg_ban(const char *chat_id, const char *user_id) {
+    if (!id_ok(chat_id) || !id_ok(user_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !user_id) return 0;
     char url[512], body[256], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/banChatMember", g_token);
@@ -1277,6 +1410,10 @@ int wtg_ban(const char *chat_id, const char *user_id) {
 }
 
 int wtg_unban(const char *chat_id, const char *user_id) {
+    if (!id_ok(chat_id) || !id_ok(user_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !user_id) return 0;
     char url[512], body[256], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/unbanChatMember", g_token);
@@ -1312,6 +1449,10 @@ const char *wtg_get_me(void) {
 }
 
 int wtg_send_dice(const char *chat_id, const char *emoji) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id) return 0;
     char ee[32], url[512], body[256], resp[512];
     json_escape(emoji ? emoji : "", ee, sizeof ee);
@@ -1322,6 +1463,10 @@ int wtg_send_dice(const char *chat_id, const char *emoji) {
 }
 
 int wtg_send_contact(const char *chat_id, const char *phone, const char *first_name) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !phone || !first_name) return 0;
     char ep[64], ef[128], url[512], body[512], resp[512];
     json_escape(phone, ep, sizeof ep);
@@ -1333,6 +1478,11 @@ int wtg_send_contact(const char *chat_id, const char *phone, const char *first_n
 }
 
 int wtg_send_venue(const char *chat_id, double lat, double lon, const char *title, const char *address) {
+    if (!isfinite(lat) || !isfinite(lon)) return 0;
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !title || !address) return 0;
     char et[256], ea[256], url[512], body[1024], resp[512];
     json_escape(title, et, sizeof et);
@@ -1345,6 +1495,10 @@ int wtg_send_venue(const char *chat_id, double lat, double lon, const char *titl
 }
 
 int wtg_leave_chat(const char *chat_id) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id) return 0;
     char url[512], body[128], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/leaveChat", g_token);
@@ -1353,6 +1507,10 @@ int wtg_leave_chat(const char *chat_id) {
 }
 
 int wtg_set_chat_title(const char *chat_id, const char *title) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !title) return 0;
     char et[256], url[512], body[512], resp[512];
     json_escape(title, et, sizeof et);
@@ -1362,6 +1520,10 @@ int wtg_set_chat_title(const char *chat_id, const char *title) {
 }
 
 int wtg_set_chat_description(const char *chat_id, const char *desc) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !desc) return 0;
     char ed[512], url[512], body[768], resp[512];
     json_escape(desc, ed, sizeof ed);
@@ -1371,6 +1533,10 @@ int wtg_set_chat_description(const char *chat_id, const char *desc) {
 }
 
 int wtg_get_chat_member_count(const char *chat_id) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id) return 0;
     char url[512], body[128], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getChatMemberCount", g_token);
@@ -1380,6 +1546,10 @@ int wtg_get_chat_member_count(const char *chat_id) {
 }
 
 int wtg_restrict_user(const char *chat_id, const char *user_id, int can_send) {
+    if (!id_ok(chat_id) || !id_ok(user_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !user_id) return 0;
     char url[512], body[512], resp[512];
     const char *b = can_send ? "true" : "false";
@@ -1391,6 +1561,10 @@ int wtg_restrict_user(const char *chat_id, const char *user_id, int can_send) {
 }
 
 int wtg_reply_kb_remove(const char *chat_id, const char *text) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !text) return 0;
     char esc[2048], url[512], body[2560], resp[512];
     json_escape(text, esc, sizeof esc);
@@ -1434,6 +1608,10 @@ int wtg_download_file(const char *file_id, const char *save_path) {
 }
 
 int wtg_react(const char *chat_id, const char *msg_id, const char *emoji) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id || !emoji) return 0;
     char ee[32], url[512], body[512], resp[512];
     json_escape(emoji, ee, sizeof ee);
@@ -1445,6 +1623,10 @@ int wtg_react(const char *chat_id, const char *msg_id, const char *emoji) {
 }
 
 int wtg_create_topic(const char *chat_id, const char *name) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !name) return 0;
     char en[256], url[512], body[512], resp[512];
     json_escape(name, en, sizeof en);
@@ -1455,6 +1637,10 @@ int wtg_create_topic(const char *chat_id, const char *name) {
 }
 
 int wtg_send_topic(const char *chat_id, const char *thread_id, const char *text) {
+    if (!id_ok(chat_id) || !id_ok(thread_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !thread_id || !text) return 0;
     char esc[4096], url[512], body[4608], resp[1024];
     json_escape(text, esc, sizeof esc);
@@ -1466,36 +1652,44 @@ int wtg_send_topic(const char *chat_id, const char *thread_id, const char *text)
 
 int wtg_answer_inline(const char *title, const char *text) {
     if (!g_token[0] || !g_inline_id[0] || !title || !text) return 0;
-    char et[256], ex[2048], url[512], body[4096], resp[512];
+    char et[256], ex[2048], eid[512], url[512], body[4096], resp[512];
+    json_escape(g_inline_id, eid, sizeof eid);
     json_escape(title, et, sizeof et);
     json_escape(text, ex, sizeof ex);
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/answerInlineQuery", g_token);
     snprintf(body, sizeof body,
              "{\"inline_query_id\":\"%s\",\"results\":[{\"type\":\"article\",\"id\":\"1\",\"title\":\"%s\",\"input_message_content\":{\"message_text\":\"%s\"}}]}",
-             g_inline_id, et, ex);
+             eid, et, ex);
     return run_curl(url, body, resp, sizeof resp);
 }
 
 int wtg_send_invoice(const char *chat_id, const char *title, const char *desc,
                      const char *payload, const char *provider_token,
                      const char *currency, int amount_cents) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !title || !desc || !payload || !provider_token || !currency) return 0;
-    char et[256], ed[512], ep[256], url[512], body[2048], resp[512];
+    char et[256], ed[512], ep[256], ept[512], ecu[64], url[512], body[2560], resp[512];
     json_escape(title, et, sizeof et);
     json_escape(desc, ed, sizeof ed);
     json_escape(payload, ep, sizeof ep);
+    json_escape(provider_token, ept, sizeof ept);
+    json_escape(currency, ecu, sizeof ecu);
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendInvoice", g_token);
     snprintf(body, sizeof body,
              "{\"chat_id\":%s,\"title\":\"%s\",\"description\":\"%s\",\"payload\":\"%s\",\"provider_token\":\"%s\",\"currency\":\"%s\",\"prices\":[{\"label\":\"%s\",\"amount\":%d}]}",
-             chat_id, et, ed, ep, provider_token, currency, et, amount_cents);
+             chat_id, et, ed, ep, ept, ecu, et, amount_cents);
     return run_curl(url, body, resp, sizeof resp);
 }
 
 int wtg_answer_pre_checkout(int ok) {
     if (!g_token[0] || !g_pre_id[0]) return 0;
-    char url[512], body[256], resp[512];
+    char eid[512], url[512], body[768], resp[512];
+    json_escape(g_pre_id, eid, sizeof eid);
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/answerPreCheckoutQuery", g_token);
-    snprintf(body, sizeof body, "{\"pre_checkout_query_id\":\"%s\",\"ok\":%s}", g_pre_id, ok ? "true" : "false");
+    snprintf(body, sizeof body, "{\"pre_checkout_query_id\":\"%s\",\"ok\":%s}", eid, ok ? "true" : "false");
     return run_curl(url, body, resp, sizeof resp);
 }
 
@@ -1526,6 +1720,10 @@ const char *wtg_get_webhook_info(void) {
 }
 
 const char *wtg_get_chat(const char *chat_id) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return "";
+    }
     static char chat_buf[4096];
     chat_buf[0] = '\0';
     if (!g_token[0] || !chat_id) return chat_buf;
@@ -1537,6 +1735,10 @@ const char *wtg_get_chat(const char *chat_id) {
 }
 
 const char *wtg_get_chat_admins(const char *chat_id) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return "";
+    }
     static char adm_buf[4096];
     adm_buf[0] = '\0';
     if (!g_token[0] || !chat_id) return adm_buf;
@@ -1548,6 +1750,10 @@ const char *wtg_get_chat_admins(const char *chat_id) {
 }
 
 const char *wtg_get_chat_member(const char *chat_id, const char *user_id) {
+    if (!id_ok(chat_id) || !id_ok(user_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return "";
+    }
     static char mem_buf[2048];
     mem_buf[0] = '\0';
     if (!g_token[0] || !chat_id || !user_id) return mem_buf;
@@ -1559,6 +1765,10 @@ const char *wtg_get_chat_member(const char *chat_id, const char *user_id) {
 }
 
 const char *wtg_get_user_photos(const char *user_id) {
+    if (!id_ok(user_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return "";
+    }
     static char ph_buf[4096];
     ph_buf[0] = '\0';
     if (!g_token[0] || !user_id) return ph_buf;
@@ -1570,14 +1780,26 @@ const char *wtg_get_user_photos(const char *user_id) {
 }
 
 int wtg_send_animation(const char *chat_id, const char *anim, const char *caption) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendAnimation", "animation", chat_id, anim, caption);
 }
 
 int wtg_send_video_note(const char *chat_id, const char *video_note) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     return send_media_url("sendVideoNote", "video_note", chat_id, video_note, NULL);
 }
 
 int wtg_stop_poll(const char *chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id) return 0;
     char url[512], body[256], resp[1024];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/stopPoll", g_token);
@@ -1586,6 +1808,10 @@ int wtg_stop_poll(const char *chat_id, const char *msg_id) {
 }
 
 int wtg_delete_reactions(const char *chat_id, const char *msg_id) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !msg_id) return 0;
     char url[512], body[256], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/setMessageReaction", g_token);
@@ -1628,6 +1854,10 @@ void wtg_kb_row(void) {
 }
 
 int wtg_send_kb(const char *chat_id, const char *text) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !text) return 0;
     if (g_kb.overflow) {
         snprintf(g_last_err, sizeof g_last_err, "inline keyboard does not fit the builder");
@@ -1654,10 +1884,11 @@ int wtg_reply_kb(const char *text) {
 
 int wtg_answer_callback(const char *text) {
     if (!g_token[0] || !g_cb_id[0]) return 0;
-    char esc[512], url[512], body[1024], resp[512];
+    char esc[512], eid[512], url[512], body[1536], resp[512];
     json_escape(text ? text : "", esc, sizeof esc);
+    json_escape(g_cb_id, eid, sizeof eid);
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/answerCallbackQuery", g_token);
-    snprintf(body, sizeof body, "{\"callback_query_id\":\"%s\",\"text\":\"%s\"}", g_cb_id, esc);
+    snprintf(body, sizeof body, "{\"callback_query_id\":\"%s\",\"text\":\"%s\"}", eid, esc);
     return run_curl(url, body, resp, sizeof resp);
 }
 
@@ -1681,6 +1912,10 @@ void wtg_rkb_row(void) {
 }
 
 int wtg_send_rkb(const char *chat_id, const char *text) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !text) return 0;
     if (g_rkb.overflow) {
         snprintf(g_last_err, sizeof g_last_err, "reply keyboard does not fit the builder");
@@ -1696,6 +1931,10 @@ int wtg_send_rkb(const char *chat_id, const char *text) {
 }
 
 const char *wtg_export_invite_link(const char *chat_id) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return "";
+    }
     static char link_buf[512];
     link_buf[0] = '\0';
     if (!g_token[0] || !chat_id) return link_buf;
@@ -1709,6 +1948,10 @@ const char *wtg_export_invite_link(const char *chat_id) {
 }
 
 int wtg_promote_user(const char *chat_id, const char *user_id, int can_manage) {
+    if (!id_ok(chat_id) || !id_ok(user_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
     if (!g_token[0] || !chat_id || !user_id) return 0;
     char url[512], body[512], resp[512];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/promoteChatMember", g_token);

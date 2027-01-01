@@ -63,6 +63,16 @@ int main(void) {
     wtg_kb_add("ok", "cb:1");
     CHECK(wtg_kb_overflow() == 0);
 
+    /* Ids are JSON numbers in request bodies; reject anything else
+       before a request is made. */
+    wtg_init("123456:TESTTOKEN");
+    CHECK(wtg_send("42,\"text\":\"injected", "hi") == 0);
+    CHECK(strstr(wtg_last_error(), "not a number") != NULL);
+    CHECK(wtg_send("@channel", "hi") == 0);
+    CHECK(wtg_delete("42", "1} , {\"x\":1") == 0);
+    CHECK(strcmp(wtg_get_chat("42;id"), "") == 0);
+    CHECK(wtg_send_location("42", 1.0 / 0.0, 0.0) == 0);
+
     if (fails) {
         fprintf(stderr, "%d checks failed\n", fails);
         return 1;
