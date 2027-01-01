@@ -17,7 +17,7 @@ int main(void) {
     CHECK(strcmp(wtg_cb_make("menu", ""), "menu:") == 0);
 
     /* Offset persistence: save, reset, load back. */
-    system("rm -rf /tmp/wtg_test");
+    if (system("rm -rf /tmp/wtg_test") != 0) return 1;
     wtg_state_file("/tmp/wtg_test/state/offset");
     CHECK(wtg_offset() == 0);
     wtg_set_offset(987654321LL);

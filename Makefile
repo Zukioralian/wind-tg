@@ -2,7 +2,7 @@ WIND ?= $(if $(wildcard ../bin/wind),../bin/wind,wind)
 WNDPKG ?= $(if $(wildcard ../bin/wndpkg),../bin/wndpkg,wndpkg)
 CFLAGS ?= -O2 -Wall -Wextra
 
-.PHONY: all package check clean test
+.PHONY: all package check clean test test-native
 all: package
 
 package: .build/package/wind.toml
@@ -37,6 +37,14 @@ check: wind.lock
 test: wind.lock .build/test_tg
 	$(WIND) run check.wnd
 	./.build/test_tg
+
+# Native tests only: no Wind toolchain, no network beyond 127.0.0.1.
+.build/transport_client: tests/transport_client.c .build/libwind_tg.a
+	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a -o $@
+
+test-native: .build/test_tg .build/transport_client
+	./.build/test_tg
+	python3 tests/test_transport.py ./.build/transport_client
 
 clean:
 	rm -rf .build wind.lock wind.lock.guard
