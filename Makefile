@@ -42,9 +42,13 @@ test: wind.lock .build/test_tg
 .build/transport_client: tests/transport_client.c .build/libwind_tg.a
 	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a -o $@
 
-test-native: .build/test_tg .build/transport_client
+.build/poll_client: tests/poll_client.c .build/libwind_tg.a
+	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a -o $@
+
+test-native: .build/test_tg .build/transport_client .build/poll_client
 	./.build/test_tg
 	python3 tests/test_transport.py ./.build/transport_client
+	python3 tests/test_poll.py ./.build/poll_client
 
 clean:
 	rm -rf .build wind.lock wind.lock.guard

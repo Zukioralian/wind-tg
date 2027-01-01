@@ -37,6 +37,9 @@ static int  g_is_inline = 0;
 static char g_inline_id[128] = {0};
 static char g_inline_q[512] = {0};
 static int  g_is_pre = 0;
+static char g_update_type[64] = {0};
+static char *g_update_raw = NULL;
+static long long g_update_id = 0;
 static char g_pre_id[128] = {0};
 
 /* Keyboard builders. A button or row is appended whole or not at all:
@@ -81,6 +84,10 @@ static int kb_append_btn(KbBuilder *b, const char *btn) {
 
 static int json_str(const char *json, const char *key, char *out, size_t out_sz);
 static long long json_int(const char *json, const char *key);
+static int json_ok(const char *json);
+static int json_result_str(const char *json, const char *key, char *out, size_t out_sz);
+static long long json_result_int(const char *json, const char *key);
+static long long json_retry_after(const char *json);
 
 void wtg_save_offset(void);
 
@@ -325,7 +332,7 @@ static int run_curl_timeout(const char *url, const char *post_json,
         out[0] = '\0';
         int ok = exec_curl(url, post_json, out, out_sz, &status, max_time);
         int error_code = ok ? (int)json_int(out, "error_code") : 0;
-        if (ok && error_code == 0 && !strstr(out, "\"ok\":false")) {
+        if (ok && json_ok(out)) {
             g_last_err[0] = '\0';
             return 1;
         }
@@ -337,8 +344,10 @@ static int run_curl_timeout(const char *url, const char *post_json,
             snprintf(g_last_err, sizeof g_last_err, "response does not fit the buffer");
         else if (!ok)
             snprintf(g_last_err, sizeof g_last_err, "curl exited with %d", status);
+        else if (!g_last_err[0])
+            snprintf(g_last_err, sizeof g_last_err, "invalid JSON in response");
 
-        int retry_after = (int)json_int(out, "retry_after");
+        int retry_after = (int)json_retry_after(out);
         int retryable = error_code == 429 ||
                         status == 6 || status == 7 || status == 28 ||
                         status == 52 || status == 56;
@@ -371,7 +380,7 @@ static int run_curl_file(const char *url, const char *field, const char *chat_id
     req.max_time = 60;
     int status = 0;
     int ok = exec_curl_req(&req, out, out_sz, &status);
-    if (ok && strstr(out, "\"ok\":false")) {
+    if (ok && !json_ok(out)) {
         char desc[512];
         if (json_str(out, "description", desc, sizeof desc))
             snprintf(g_last_err, sizeof g_last_err, "%s", desc);
@@ -402,34 +411,365 @@ static int json_escape(const char *src, char *dst, size_t dst_sz) {
     return src && src[i] != '\0';
 }
 
-static int json_str(const char *json, const char *key, char *out, size_t out_sz) {
-    char pat[128];
-    snprintf(pat, sizeof pat, "\"%s\":\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return 0;
-    p += strlen(pat);
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < out_sz) {
-        if (*p == '\\' && p[1]) {
+/* ---- JSON parser ---------------------------------------------------------
+   A small validating parser over value spans. Lookups only see the keys of
+   the object they are given, so a "text" inside reply_to_message or a
+   "username" inside a nested chat can never shadow the real field. */
+
+typedef struct { const char *s; size_t len; } JVal;
+
+static const char *j_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+static int j_hex4(const char *p, const char *end, unsigned *out) {
+    if (end - p < 4) return 0;
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+/* p at the opening quote. On success *next is past the closing quote. */
+static int j_scan_string(const char *p, const char *end, const char **next) {
+    if (p >= end || *p != '"') return 0;
+    p++;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') { *next = p + 1; return 1; }
+        if (c < 0x20) return 0;
+        if (c == '\\') {
             p++;
-            if (*p == 'n') out[i++] = '\n';
-            else out[i++] = *p;
-            p++;
-        } else {
-            out[i++] = *p++;
+            if (p >= end) return 0;
+            if (*p == 'u') {
+                unsigned v;
+                if (!j_hex4(p + 1, end, &v)) return 0;
+                p += 5;
+                continue;
+            }
+            if (!strchr("\"\\/bfnrt", *p)) return 0;
         }
+        p++;
+    }
+    return 0;
+}
+
+static int j_scan_value(const char *p, const char *end, int depth,
+                        JVal *out, const char **next);
+
+static int j_scan_compound(const char *p, const char *end, int depth,
+                           char open, char close, JVal *out, const char **next) {
+    const char *start = p;
+    p++; /* open */
+    p = j_skip_ws(p, end);
+    if (p < end && *p == close) {
+        out->s = start;
+        out->len = (size_t)(p + 1 - start);
+        *next = p + 1;
+        return 1;
+    }
+    for (;;) {
+        p = j_skip_ws(p, end);
+        if (open == '{') {
+            const char *after_key;
+            if (!j_scan_string(p, end, &after_key)) return 0;
+            p = j_skip_ws(after_key, end);
+            if (p >= end || *p != ':') return 0;
+            p++;
+        }
+        JVal member;
+        const char *after;
+        if (!j_scan_value(p, end, depth + 1, &member, &after)) return 0;
+        p = j_skip_ws(after, end);
+        if (p < end && *p == ',') { p++; continue; }
+        if (p < end && *p == close) {
+            out->s = start;
+            out->len = (size_t)(p + 1 - start);
+            *next = p + 1;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int j_scan_value(const char *p, const char *end, int depth,
+                        JVal *out, const char **next) {
+    if (depth > 64) return 0;
+    p = j_skip_ws(p, end);
+    if (p >= end) return 0;
+    const char *start = p;
+    if (*p == '{') return j_scan_compound(p, end, depth, '{', '}', out, next);
+    if (*p == '[') return j_scan_compound(p, end, depth, '[', ']', out, next);
+    if (*p == '"') {
+        const char *after;
+        if (!j_scan_string(p, end, &after)) return 0;
+        out->s = start;
+        out->len = (size_t)(after - start);
+        *next = after;
+        return 1;
+    }
+    if (end - p >= 4 && strncmp(p, "true", 4) == 0) {
+        out->s = p; out->len = 4; *next = p + 4; return 1;
+    }
+    if (end - p >= 5 && strncmp(p, "false", 5) == 0) {
+        out->s = p; out->len = 5; *next = p + 5; return 1;
+    }
+    if (end - p >= 4 && strncmp(p, "null", 4) == 0) {
+        out->s = p; out->len = 4; *next = p + 4; return 1;
+    }
+    /* number */
+    const char *q = p;
+    if (q < end && *q == '-') q++;
+    if (q >= end || *q < '0' || *q > '9') return 0;
+    if (*q == '0') q++;
+    else while (q < end && *q >= '0' && *q <= '9') q++;
+    if (q < end && *q == '.') {
+        q++;
+        if (q >= end || *q < '0' || *q > '9') return 0;
+        while (q < end && *q >= '0' && *q <= '9') q++;
+    }
+    if (q < end && (*q == 'e' || *q == 'E')) {
+        q++;
+        if (q < end && (*q == '+' || *q == '-')) q++;
+        if (q >= end || *q < '0' || *q > '9') return 0;
+        while (q < end && *q >= '0' && *q <= '9') q++;
+    }
+    out->s = start;
+    out->len = (size_t)(q - start);
+    *next = q;
+    return 1;
+}
+
+static int j_parse(const char *text, JVal *out) {
+    if (!text) return 0;
+    const char *end = text + strlen(text);
+    const char *next;
+    if (!j_scan_value(text, end, 0, out, &next)) return 0;
+    return j_skip_ws(next, end) == end;
+}
+
+static int j_is(JVal v, char c) { return v.len > 0 && v.s[0] == c; }
+
+static size_t j_put_utf8(char *out, size_t out_sz, size_t i, unsigned cp) {
+    char enc[4];
+    int n;
+    if (cp < 0x80) { enc[0] = (char)cp; n = 1; }
+    else if (cp < 0x800) {
+        enc[0] = (char)(0xC0 | (cp >> 6));
+        enc[1] = (char)(0x80 | (cp & 0x3F));
+        n = 2;
+    } else if (cp < 0x10000) {
+        enc[0] = (char)(0xE0 | (cp >> 12));
+        enc[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        enc[2] = (char)(0x80 | (cp & 0x3F));
+        n = 3;
+    } else {
+        enc[0] = (char)(0xF0 | (cp >> 18));
+        enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        enc[3] = (char)(0x80 | (cp & 0x3F));
+        n = 4;
+    }
+    if (i + (size_t)n + 1 > out_sz) return i;
+    memcpy(out + i, enc, (size_t)n);
+    return i + (size_t)n;
+}
+
+/* Decode a JSON string value into out (truncated on a codepoint edge). */
+static int j_as_str(JVal v, char *out, size_t out_sz) {
+    if (!j_is(v, '"') || out_sz == 0) return 0;
+    const char *p = v.s + 1;
+    const char *end = v.s + v.len - 1;
+    size_t i = 0;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c != '\\') {
+            if (i + 2 > out_sz) break;
+            out[i++] = (char)c;
+            p++;
+            continue;
+        }
+        p++;
+        if (p >= end) break;
+        char e = *p++;
+        unsigned cp;
+        switch (e) {
+            case 'n': cp = '\n'; break;
+            case 'r': cp = '\r'; break;
+            case 't': cp = '\t'; break;
+            case 'b': cp = '\b'; break;
+            case 'f': cp = '\f'; break;
+            case 'u': {
+                if (!j_hex4(p, end, &cp)) { cp = 0xFFFD; break; }
+                p += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF &&
+                    end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                    unsigned lo;
+                    if (j_hex4(p + 2, end, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        p += 6;
+                    } else cp = 0xFFFD;
+                } else if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                break;
+            }
+            default: cp = (unsigned char)e; break; /* \" \\ \/ */
+        }
+        size_t before = i;
+        i = j_put_utf8(out, out_sz, i, cp);
+        if (i == before && cp >= 0x80) break;
     }
     out[i] = '\0';
     return 1;
 }
 
+static long long j_as_int(JVal v) {
+    if (!v.len || !(v.s[0] == '-' || (v.s[0] >= '0' && v.s[0] <= '9'))) return 0;
+    return strtoll(v.s, NULL, 10);
+}
+
+typedef int (*JMemberFn)(const char *key, JVal value, void *ctx);
+
+/* Iterate the members of an object value. The callback returns 1 to stop. */
+static int j_obj_each(JVal obj, JMemberFn fn, void *ctx) {
+    if (!j_is(obj, '{')) return 0;
+    const char *p = obj.s + 1;
+    const char *end = obj.s + obj.len;
+    p = j_skip_ws(p, end);
+    if (p < end && *p == '}') return 1;
+    for (;;) {
+        const char *after_key;
+        p = j_skip_ws(p, end);
+        if (!j_scan_string(p, end, &after_key)) return 0;
+        JVal keyv = {p, (size_t)(after_key - p)};
+        char key[128];
+        int key_ok = j_as_str(keyv, key, sizeof key) &&
+                     keyv.len <= sizeof key + 2;
+        p = j_skip_ws(after_key, end);
+        if (p >= end || *p != ':') return 0;
+        JVal value;
+        const char *after;
+        if (!j_scan_value(p + 1, end, 0, &value, &after)) return 0;
+        if (key_ok && fn(key, value, ctx)) return 1;
+        p = j_skip_ws(after, end);
+        if (p < end && *p == ',') { p++; continue; }
+        return p < end && *p == '}';
+    }
+}
+
+struct JGetCtx { const char *key; JVal *out; int found; };
+static int j_get_cb(const char *key, JVal value, void *ctx_) {
+    struct JGetCtx *ctx = ctx_;
+    if (strcmp(key, ctx->key) == 0) {
+        *ctx->out = value;
+        ctx->found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int j_obj_get(JVal obj, const char *key, JVal *out) {
+    struct JGetCtx ctx = {key, out, 0};
+    j_obj_each(obj, j_get_cb, &ctx);
+    return ctx.found;
+}
+
+static int j_arr_each(JVal arr, JMemberFn fn, void *ctx) {
+    if (!j_is(arr, '[')) return 0;
+    const char *p = arr.s + 1;
+    const char *end = arr.s + arr.len;
+    p = j_skip_ws(p, end);
+    if (p < end && *p == ']') return 1;
+    for (;;) {
+        JVal value;
+        const char *after;
+        if (!j_scan_value(p, end, 0, &value, &after)) return 0;
+        if (fn(NULL, value, ctx)) return 1;
+        p = j_skip_ws(after, end);
+        if (p < end && *p == ',') { p++; continue; }
+        return p < end && *p == ']';
+    }
+}
+
+struct JArrCtx { size_t want, idx; JVal *out; int found; };
+static int j_arr_cb(const char *key, JVal value, void *ctx_) {
+    (void)key;
+    struct JArrCtx *ctx = ctx_;
+    if (ctx->idx == ctx->want) {
+        *ctx->out = value;
+        ctx->found = 1;
+        return 1;
+    }
+    ctx->idx++;
+    return 0;
+}
+
+static int j_arr_get(JVal arr, size_t idx, JVal *out) {
+    struct JArrCtx ctx = {idx, 0, out, 0};
+    j_arr_each(arr, j_arr_cb, &ctx);
+    return ctx.found;
+}
+
+static int j_count_cb(const char *key, JVal value, void *ctx) {
+    (void)key; (void)value;
+    (*(size_t *)ctx)++;
+    return 0;
+}
+
+static size_t j_arr_len(JVal arr) {
+    size_t n = 0;
+    j_arr_each(arr, j_count_cb, &n);
+    return n;
+}
+
+/* Top-level field of a JSON document. */
+static int json_str(const char *json, const char *key, char *out, size_t out_sz) {
+    JVal doc, v;
+    if (!j_parse(json, &doc) || !j_obj_get(doc, key, &v)) return 0;
+    return j_as_str(v, out, out_sz);
+}
+
 static long long json_int(const char *json, const char *key) {
-    char pat[128];
-    snprintf(pat, sizeof pat, "\"%s\":", key);
-    const char *p = strstr(json, pat);
-    if (!p) return 0;
-    p += strlen(pat);
-    return strtoll(p, NULL, 10);
+    JVal doc, v;
+    if (!j_parse(json, &doc) || !j_obj_get(doc, key, &v)) return 0;
+    return j_as_int(v);
+}
+
+static int json_ok(const char *json) {
+    JVal doc, v;
+    if (!j_parse(json, &doc) || !j_obj_get(doc, "ok", &v)) return 0;
+    return v.len == 4 && strncmp(v.s, "true", 4) == 0;
+}
+
+static long long json_retry_after(const char *json) {
+    JVal doc, params, v;
+    if (!j_parse(json, &doc) || !j_obj_get(doc, "parameters", &params) ||
+        !j_obj_get(params, "retry_after", &v))
+        return 0;
+    return j_as_int(v);
+}
+
+static int json_result_str(const char *json, const char *key, char *out, size_t out_sz) {
+    JVal doc, result, v;
+    if (!j_parse(json, &doc) || !j_obj_get(doc, "result", &result) ||
+        !j_obj_get(result, key, &v))
+        return 0;
+    return j_as_str(v, out, out_sz);
+}
+
+static long long json_result_int(const char *json, const char *key) {
+    JVal doc, result, v;
+    if (!j_parse(json, &doc) || !j_obj_get(doc, "result", &result) ||
+        !j_obj_get(result, key, &v))
+        return 0;
+    return j_as_int(v);
 }
 
 void wtg_init(const char *token) {
@@ -441,62 +781,149 @@ void wtg_set_parse_mode(const char *mode) {
     else g_parse_mode[0] = '\0';
 }
 
+/* ---- update extraction ------------------------------------------------- */
+
+struct TypeCtx { char *type; size_t type_sz; JVal *value; int found; };
+static int j_type_cb(const char *key, JVal value, void *ctx_) {
+    struct TypeCtx *ctx = ctx_;
+    if (strcmp(key, "update_id") == 0) return 0;
+    snprintf(ctx->type, ctx->type_sz, "%s", key);
+    *ctx->value = value;
+    ctx->found = 1;
+    return 1;
+}
+
+static void field_str(JVal obj, const char *key, char *out, size_t out_sz) {
+    JVal v;
+    out[0] = '\0';
+    if (j_is(obj, '{') && j_obj_get(obj, key, &v)) j_as_str(v, out, out_sz);
+}
+
+static void field_id(JVal obj, const char *key, char *out, size_t out_sz) {
+    JVal v;
+    out[0] = '\0';
+    if (j_is(obj, '{') && j_obj_get(obj, key, &v)) {
+        long long id = j_as_int(v);
+        if (id != 0) snprintf(out, out_sz, "%lld", id);
+    }
+}
+
+static int is_message_type(const char *type) {
+    static const char *types[] = {
+        "message", "edited_message", "channel_post", "edited_channel_post",
+        "business_message", "edited_business_message", NULL
+    };
+    for (int i = 0; types[i]; i++)
+        if (strcmp(type, types[i]) == 0) return 1;
+    return 0;
+}
+
+static void extract_file_id(JVal msg) {
+    static const char *keys[] = {
+        "document", "audio", "video", "voice", "video_note",
+        "animation", "sticker", NULL
+    };
+    g_file_id[0] = '\0';
+    if (!j_is(msg, '{')) return;
+    for (int i = 0; keys[i]; i++) {
+        JVal media;
+        if (j_obj_get(msg, keys[i], &media) && j_is(media, '{')) {
+            field_str(media, "file_id", g_file_id, sizeof g_file_id);
+            if (g_file_id[0]) return;
+        }
+    }
+    JVal photo;
+    if (j_obj_get(msg, "photo", &photo) && j_is(photo, '[')) {
+        size_t n = j_arr_len(photo);
+        JVal last;
+        if (n > 0 && j_arr_get(photo, n - 1, &last))
+            field_str(last, "file_id", g_file_id, sizeof g_file_id);
+    }
+}
+
+/* Fill the current-update globals from one update object. Every update
+   type is delivered: unknown ones keep their name in wtg_update_type()
+   and the whole object in wtg_update_raw(). */
+static void parse_update(JVal upd) {
+    g_chat_id[0] = g_user_id[0] = g_msg_id[0] = g_text[0] = '\0';
+    g_user[0] = g_first_name[0] = g_chat_type[0] = g_file_id[0] = '\0';
+    g_cb_id[0] = g_cb_data[0] = g_inline_id[0] = g_inline_q[0] = '\0';
+    g_pre_id[0] = '\0';
+    g_is_cb = g_is_inline = g_is_pre = 0;
+    snprintf(g_update_type, sizeof g_update_type, "unknown");
+    free(g_update_raw);
+    g_update_raw = strndup(upd.s, upd.len);
+    JVal idv;
+    g_update_id = j_obj_get(upd, "update_id", &idv) ? j_as_int(idv) : 0;
+
+    JVal payload = {NULL, 0};
+    struct TypeCtx ctx = {g_update_type, sizeof g_update_type, &payload, 0};
+    j_obj_each(upd, j_type_cb, &ctx);
+    if (!ctx.found || !j_is(payload, '{')) return;
+
+    g_is_cb = strcmp(g_update_type, "callback_query") == 0;
+    g_is_inline = strcmp(g_update_type, "inline_query") == 0;
+    g_is_pre = strcmp(g_update_type, "pre_checkout_query") == 0;
+    if (g_is_cb) {
+        field_str(payload, "id", g_cb_id, sizeof g_cb_id);
+        field_str(payload, "data", g_cb_data, sizeof g_cb_data);
+    }
+    if (g_is_inline) {
+        field_str(payload, "id", g_inline_id, sizeof g_inline_id);
+        field_str(payload, "query", g_inline_q, sizeof g_inline_q);
+    }
+    if (g_is_pre) field_str(payload, "id", g_pre_id, sizeof g_pre_id);
+
+    JVal msg = {NULL, 0};
+    if (is_message_type(g_update_type)) msg = payload;
+    else j_obj_get(payload, "message", &msg);
+
+    JVal from = {NULL, 0}, chat = {NULL, 0};
+    if (!j_obj_get(payload, "from", &from) && j_is(msg, '{'))
+        j_obj_get(msg, "from", &from);
+    if (j_is(msg, '{')) j_obj_get(msg, "chat", &chat);
+    if (!j_is(chat, '{')) j_obj_get(payload, "chat", &chat);
+
+    field_id(chat, "id", g_chat_id, sizeof g_chat_id);
+    field_str(chat, "type", g_chat_type, sizeof g_chat_type);
+    field_id(from, "id", g_user_id, sizeof g_user_id);
+    field_str(from, "username", g_user, sizeof g_user);
+    field_str(from, "first_name", g_first_name, sizeof g_first_name);
+    if (j_is(msg, '{')) {
+        field_id(msg, "message_id", g_msg_id, sizeof g_msg_id);
+        field_str(msg, "text", g_text, sizeof g_text);
+        if (!g_text[0]) field_str(msg, "caption", g_text, sizeof g_text);
+        extract_file_id(msg);
+    }
+}
+
 int wtg_poll(int timeout_sec) {
     if (!g_token[0]) return 0;
-    char url[512];
-    snprintf(url, sizeof url,
-             "https://api.telegram.org/bot%s/getUpdates?limit=1&timeout=%d&offset=%lld",
-             g_token, timeout_sec > 0 ? timeout_sec : 10, g_offset);
-    static char resp[65536];
-    if (!run_curl(url, NULL, resp, sizeof resp)) return 0;
-    long long uid = json_int(resp, "update_id");
-    if (uid <= 0) return 0;
-    g_offset = uid + 1;
-    if (g_state_path[0]) wtg_save_offset();
-
-    const char *cb = strstr(resp, "\"callback_query\":");
-    g_is_cb = cb ? 1 : 0;
-    if (cb) {
-        json_str(cb, "id", g_cb_id, sizeof g_cb_id);
-        json_str(cb, "data", g_cb_data, sizeof g_cb_data);
-    } else {
-        g_cb_id[0] = '\0';
-        g_cb_data[0] = '\0';
+    int timeout = timeout_sec > 0 ? timeout_sec : 10;
+    if (timeout > 50) timeout = 50;
+    char url[512], body[160];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getUpdates", g_token);
+    snprintf(body, sizeof body,
+             "{\"offset\":%lld,\"limit\":1,\"timeout\":%d}", g_offset, timeout);
+    static char resp[262144];
+    if (!run_curl_timeout(url, body, resp, sizeof resp, timeout + 15)) return 0;
+    JVal doc, result, upd;
+    if (!j_parse(resp, &doc) || !j_obj_get(doc, "result", &result) ||
+        !j_arr_get(result, 0, &upd))
+        return 0;
+    parse_update(upd);
+    if (g_update_id > 0) {
+        g_offset = g_update_id + 1;
+        if (g_state_path[0]) wtg_save_offset();
     }
+    return 1;
+}
 
-    const char *chat = strstr(resp, "\"chat\":");
-    long long cid = chat ? json_int(chat, "id") : 0;
-    snprintf(g_chat_id, sizeof g_chat_id, "%lld", cid);
-
-    const char *from = strstr(resp, "\"from\":");
-    long long fid = from ? json_int(from, "id") : 0;
-    snprintf(g_user_id, sizeof g_user_id, "%lld", fid);
-
-    long long mid = json_int(resp, "message_id");
-    snprintf(g_msg_id, sizeof g_msg_id, "%lld", mid);
-
-    if (!json_str(resp, "text", g_text, sizeof g_text)) g_text[0] = '\0';
-    if (!json_str(resp, "username", g_user, sizeof g_user)) g_user[0] = '\0';
-    if (!json_str(resp, "first_name", g_first_name, sizeof g_first_name)) g_first_name[0] = '\0';
-    if (!chat || !json_str(chat, "type", g_chat_type, sizeof g_chat_type)) g_chat_type[0] = '\0';
-    if (!json_str(resp, "file_id", g_file_id, sizeof g_file_id)) g_file_id[0] = '\0';
-
-    const char *iq = strstr(resp, "\"inline_query\":");
-    g_is_inline = iq ? 1 : 0;
-    if (iq) {
-        json_str(iq, "id", g_inline_id, sizeof g_inline_id);
-        json_str(iq, "query", g_inline_q, sizeof g_inline_q);
-    } else {
-        g_inline_id[0] = '\0';
-        g_inline_q[0] = '\0';
-    }
-
-    const char *pq = strstr(resp, "\"pre_checkout_query\":");
-    g_is_pre = pq ? 1 : 0;
-    if (pq) json_str(pq, "id", g_pre_id, sizeof g_pre_id);
-    else g_pre_id[0] = '\0';
-
-    return (cid != 0 || g_is_inline || g_is_pre) ? 1 : 0;
+const char *wtg_update_type(void) { return g_update_type; }
+const char *wtg_update_raw(void)  { return g_update_raw ? g_update_raw : ""; }
+long long   wtg_update_id(void)   { return g_update_id; }
+int         wtg_update_id_int(void) {
+    return g_update_id > INT_MAX ? -1 : (int)g_update_id;
 }
 
 const char *wtg_chat_id(void)       { return g_chat_id; }
@@ -848,7 +1275,7 @@ int wtg_download_file(const char *file_id, const char *save_path) {
     snprintf(body, sizeof body, "{\"file_id\":\"%s\"}", efid);
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getFile", g_token);
     if (!run_curl(url, body, resp, sizeof resp)) return 0;
-    if (!json_str(resp, "file_path", fpath, sizeof fpath)) return 0;
+    if (!json_result_str(resp, "file_path", fpath, sizeof fpath)) return 0;
     /* The path comes from the server; keep it inside the file area. */
     if (fpath[0] == '/' || strstr(fpath, "..")) return 0;
     for (const char *q = fpath; *q; q++) {
@@ -891,7 +1318,7 @@ int wtg_create_topic(const char *chat_id, const char *name) {
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/createForumTopic", g_token);
     snprintf(body, sizeof body, "{\"chat_id\":%s,\"name\":\"%s\"}", chat_id, en);
     if (!run_curl(url, body, resp, sizeof resp)) return 0;
-    return (int)json_int(resp, "message_thread_id");
+    return (int)json_result_int(resp, "message_thread_id");
 }
 
 int wtg_send_topic(const char *chat_id, const char *thread_id, const char *text) {
@@ -1161,19 +1588,15 @@ int wtg_promote_user(const char *chat_id, const char *user_id, int can_manage) {
 
 int wtg_get_updates_count(void) {
     if (!g_token[0]) return 0;
-    char url[512];
-    snprintf(url, sizeof url,
-             "https://api.telegram.org/bot%s/getUpdates?limit=100&timeout=0&offset=%lld",
-             g_token, g_offset);
-    static char resp[65536];
-    if (!run_curl(url, NULL, resp, sizeof resp)) return 0;
-    int count = 0;
-    const char *p = resp;
-    while ((p = strstr(p, "\"update_id\":")) != NULL) {
-        count++;
-        p += 12;
-    }
-    return count;
+    char url[512], body[128];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getUpdates", g_token);
+    snprintf(body, sizeof body,
+             "{\"offset\":%lld,\"limit\":100,\"timeout\":0}", g_offset);
+    static char resp[262144];
+    if (!run_curl(url, body, resp, sizeof resp)) return 0;
+    JVal doc, result;
+    if (!j_parse(resp, &doc) || !j_obj_get(doc, "result", &result)) return 0;
+    return (int)j_arr_len(result);
 }
 
 void wtg_set_retries(int n) {
