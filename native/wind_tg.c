@@ -40,6 +40,12 @@ static int  g_is_pre = 0;
 static char g_update_type[64] = {0};
 static char *g_update_raw = NULL;
 static long long g_update_id = 0;
+static long long g_last_delivered = 0;
+static int g_auto_ack = 0;
+static int g_poll_limit = 100;
+static char g_allowed_json[1024] = {0};
+static char **g_queue = NULL;
+static size_t g_queue_head = 0, g_queue_len = 0, g_queue_cap = 0;
 static char g_pre_id[128] = {0};
 
 /* Keyboard builders. A button or row is appended whole or not at all:
@@ -90,6 +96,7 @@ static long long json_result_int(const char *json, const char *key);
 static long long json_retry_after(const char *json);
 
 void wtg_save_offset(void);
+static void queue_clear(void);
 
 /* ---- curl transport ------------------------------------------------------
    curl runs through fork/execvp, never through a shell. The URL (which
@@ -774,6 +781,8 @@ static long long json_result_int(const char *json, const char *key) {
 
 void wtg_init(const char *token) {
     if (token) snprintf(g_token, sizeof g_token, "%s", token);
+    queue_clear();
+    g_last_delivered = 0;
 }
 
 void wtg_set_parse_mode(const char *mode) {
@@ -897,25 +906,149 @@ static void parse_update(JVal upd) {
     }
 }
 
-int wtg_poll(int timeout_sec) {
-    if (!g_token[0]) return 0;
-    int timeout = timeout_sec > 0 ? timeout_sec : 10;
-    if (timeout > 50) timeout = 50;
-    char url[512], body[160];
-    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getUpdates", g_token);
-    snprintf(body, sizeof body,
-             "{\"offset\":%lld,\"limit\":1,\"timeout\":%d}", g_offset, timeout);
-    static char resp[262144];
-    if (!run_curl_timeout(url, body, resp, sizeof resp, timeout + 15)) return 0;
-    JVal doc, result, upd;
-    if (!j_parse(resp, &doc) || !j_obj_get(doc, "result", &result) ||
-        !j_arr_get(result, 0, &upd))
-        return 0;
-    parse_update(upd);
-    if (g_update_id > 0) {
-        g_offset = g_update_id + 1;
+static void queue_clear(void) {
+    for (size_t i = g_queue_head; i < g_queue_len; i++) free(g_queue[i]);
+    g_queue_head = g_queue_len = 0;
+}
+
+static int queue_push(JVal upd) {
+    if (g_queue_len == g_queue_cap) {
+        size_t cap = g_queue_cap ? g_queue_cap * 2 : 16;
+        char **q = realloc(g_queue, cap * sizeof *q);
+        if (!q) return 0;
+        g_queue = q;
+        g_queue_cap = cap;
+    }
+    g_queue[g_queue_len] = strndup(upd.s, upd.len);
+    if (!g_queue[g_queue_len]) return 0;
+    g_queue_len++;
+    return 1;
+}
+
+int wtg_pending(void) {
+    return (int)(g_queue_len - g_queue_head);
+}
+
+/* Confirm the updates delivered so far. Until this is called the saved
+   offset does not move, so a restart redelivers them. */
+void wtg_ack(void) {
+    if (g_last_delivered >= g_offset && g_last_delivered > 0) {
+        g_offset = g_last_delivered + 1;
         if (g_state_path[0]) wtg_save_offset();
     }
+}
+
+void wtg_set_auto_ack(int on) { g_auto_ack = on ? 1 : 0; }
+
+void wtg_set_poll_limit(int n) {
+    g_poll_limit = n < 1 ? 1 : (n > 100 ? 100 : n);
+}
+
+/* Comma-separated update types, e.g. "message,callback_query".
+   NULL or empty clears the filter. Returns 0 on a bad type name. */
+int wtg_set_allowed_updates(const char *csv) {
+    g_allowed_json[0] = '\0';
+    if (!csv || !csv[0]) return 1;
+    size_t len = 0;
+    int first = 1;
+    const char *p = csv;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        const char *start = p;
+        while ((*p >= 'a' && *p <= 'z') || *p == '_') p++;
+        if (p == start || (*p && *p != ',' && *p != ' ')) {
+            g_allowed_json[0] = '\0';
+            return 0;
+        }
+        size_t n = (size_t)(p - start);
+        size_t need = len + n + 4;
+        if (need + 2 > sizeof g_allowed_json) {
+            g_allowed_json[0] = '\0';
+            return 0;
+        }
+        len += (size_t)snprintf(g_allowed_json + len, sizeof g_allowed_json - len,
+                                "%s\"%.*s\"", first ? "[" : ",", (int)n, start);
+        first = 0;
+    }
+    if (first) return 1;
+    snprintf(g_allowed_json + len, sizeof g_allowed_json - len, "]");
+    return 1;
+}
+
+/* Offset for the next getUpdates request: unacked updates already
+   delivered in this process are not fetched again, but the saved
+   offset only moves on wtg_ack(). */
+static long long fetch_offset(void) {
+    long long next = g_last_delivered + 1;
+    return next > g_offset ? next : g_offset;
+}
+
+/* run_curl with a response buffer that grows up to 16 MiB. */
+static int run_curl_dyn(const char *url, const char *body, int max_time,
+                        char **out) {
+    size_t cap = 262144;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf) return 0;
+        if (run_curl_timeout(url, body, buf, cap, max_time)) {
+            *out = buf;
+            return 1;
+        }
+        free(buf);
+        if (strcmp(g_last_err, "response does not fit the buffer") != 0 ||
+            cap >= 16u * 1024 * 1024)
+            return 0;
+        cap *= 2;
+    }
+}
+
+int wtg_poll(int timeout_sec) {
+    if (!g_token[0]) return 0;
+    if (g_queue_head >= g_queue_len) {
+        queue_clear();
+        int timeout = timeout_sec > 0 ? timeout_sec : 10;
+        if (timeout > 50) timeout = 50;
+        char url[512], body[1400];
+        snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getUpdates", g_token);
+        if (g_allowed_json[0])
+            snprintf(body, sizeof body,
+                     "{\"offset\":%lld,\"limit\":%d,\"timeout\":%d,"
+                     "\"allowed_updates\":%s}",
+                     fetch_offset(), g_poll_limit, timeout, g_allowed_json);
+        else
+            snprintf(body, sizeof body,
+                     "{\"offset\":%lld,\"limit\":%d,\"timeout\":%d}",
+                     fetch_offset(), g_poll_limit, timeout);
+        char *resp = NULL;
+        if (!run_curl_dyn(url, body, timeout + 15, &resp)) return 0;
+        JVal doc, result;
+        int ok = j_parse(resp, &doc) && j_obj_get(doc, "result", &result) &&
+                 j_is(result, '[');
+        if (ok) {
+            size_t n = j_arr_len(result);
+            for (size_t i = 0; i < n; i++) {
+                JVal upd;
+                if (j_arr_get(result, i, &upd)) queue_push(upd);
+            }
+        }
+        free(resp);
+        if (!ok) {
+            snprintf(g_last_err, sizeof g_last_err, "invalid JSON in response");
+            return 0;
+        }
+        if (g_queue_head >= g_queue_len) return 0;
+    }
+    char *raw = g_queue[g_queue_head++];
+    JVal upd;
+    if (!j_parse(raw, &upd)) {
+        free(raw);
+        return 0;
+    }
+    parse_update(upd);
+    free(raw);
+    if (g_update_id > g_last_delivered) g_last_delivered = g_update_id;
+    if (g_auto_ack) wtg_ack();
     return 1;
 }
 
@@ -1591,12 +1724,15 @@ int wtg_get_updates_count(void) {
     char url[512], body[128];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/getUpdates", g_token);
     snprintf(body, sizeof body,
-             "{\"offset\":%lld,\"limit\":100,\"timeout\":0}", g_offset);
-    static char resp[262144];
-    if (!run_curl(url, body, resp, sizeof resp)) return 0;
+             "{\"offset\":%lld,\"limit\":100,\"timeout\":0}", fetch_offset());
+    char *resp = NULL;
+    if (!run_curl_dyn(url, body, 35, &resp)) return 0;
     JVal doc, result;
-    if (!j_parse(resp, &doc) || !j_obj_get(doc, "result", &result)) return 0;
-    return (int)j_arr_len(result);
+    int n = 0;
+    if (j_parse(resp, &doc) && j_obj_get(doc, "result", &result))
+        n = (int)j_arr_len(result);
+    free(resp);
+    return n + wtg_pending();
 }
 
 void wtg_set_retries(int n) {
@@ -1638,6 +1774,8 @@ void wtg_state_file(const char *path) {
     long long v = 0;
     if (fscanf(f, "%lld", &v) == 1 && v > 0) g_offset = v;
     fclose(f);
+    queue_clear();
+    g_last_delivered = 0;
 }
 
 void wtg_save_offset(void) {
@@ -1673,6 +1811,8 @@ const char *wtg_offset_str(void) {
 
 void wtg_set_offset(long long offset) {
     g_offset = offset > 0 ? offset : 0;
+    g_last_delivered = 0;
+    queue_clear();
 }
 
 static void split_callback(void) {

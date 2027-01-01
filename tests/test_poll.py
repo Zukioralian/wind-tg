@@ -50,27 +50,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+def run_client(client, env, state, ack, max_polls):
+    r = subprocess.run([client, state, str(ack), str(max_polls)], env=env,
+                       capture_output=True, text=True, timeout=30)
+    print(r.stdout, r.stderr)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return r.stdout.strip().splitlines()
+
+
 def main():
     client = sys.argv[1]
     srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     env = dict(os.environ, WIND_TG_API_BASE=f"http://127.0.0.1:{srv.server_port}")
-    r = subprocess.run([client], env=env, capture_output=True, text=True, timeout=30)
-    print(r.stdout, r.stderr)
-    assert r.returncode == 0, r.stdout + r.stderr
-    lines = r.stdout.strip().splitlines()
-    assert lines[-1].startswith("empty"), lines
-    rows = [line.split("|") for line in lines[:-1]]
-    assert len(rows) == 4, rows
-    assert rows[0][:8] == ["message", "10", "-100", "7", "real_user",
-                            "свой \"текст\" A\U0001F600", "", "big"], rows[0]
-    assert json.loads(rows[0][8])["update_id"] == 10
-    # Unknown type is delivered, not dropped.
-    assert rows[1][0] == "poll_answer" and rows[1][1] == "11", rows[1]
-    assert json.loads(rows[1][8])["poll_answer"]["poll_id"] == "p1"
-    assert rows[2][:8] == ["callback_query", "12", "42", "8", "clicker",
-                            "меню", "buy:42", ""], rows[2]
-    assert rows[3][0] == "edited_message" and rows[3][5] == "правка", rows[3]
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        state = os.path.join(td, "offset")
+        lines = run_client(client, env, state, ack=1, max_polls=8)
+        assert lines[-1].startswith("empty"), lines
+        rows = [line.split("|") for line in lines[:-1]]
+        assert len(rows) == 4, rows
+        assert rows[0][:8] == ["message", "10", "-100", "7", "real_user",
+                                "свой \"текст\" A\U0001F600", "", "big"], rows[0]
+        assert json.loads(rows[0][8])["update_id"] == 10
+        # Unknown type is delivered, not dropped.
+        assert rows[1][0] == "poll_answer" and rows[1][1] == "11", rows[1]
+        assert json.loads(rows[1][8])["poll_answer"]["poll_id"] == "p1"
+        assert rows[2][:8] == ["callback_query", "12", "42", "8", "clicker",
+                                "меню", "buy:42", ""], rows[2]
+        assert rows[3][0] == "edited_message" and rows[3][5] == "правка", rows[3]
+        # One batch request for all four, then one empty poll at offset 14.
+        assert len(requests) == 2, requests
+        assert requests[0]["limit"] == 100
+        assert requests[0]["allowed_updates"] == [
+            "message", "callback_query", "poll_answer", "edited_message"]
+        assert requests[1]["offset"] == 14, requests
+        # Acked updates stay gone after a restart.
+        lines = run_client(client, env, state, ack=1, max_polls=8)
+        assert len(lines) == 1 and lines[0].startswith("empty"), lines
+        # Without ack the same updates come back after a restart.
+        state2 = os.path.join(td, "offset2")
+        lines = run_client(client, env, state2, ack=0, max_polls=2)
+        assert len(lines) == 2, lines
+        lines = run_client(client, env, state2, ack=1, max_polls=8)
+        rows = [line.split("|") for line in lines[:-1]]
+        assert [r[1] for r in rows] == ["10", "11", "12", "13"], rows
     print("poll checks passed")
 
 

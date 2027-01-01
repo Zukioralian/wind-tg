@@ -4,6 +4,11 @@
 void        wtg_init(const char *token);
 void        wtg_set_parse_mode(const char *mode);
 int         wtg_poll(int timeout_sec);
+void        wtg_ack(void);
+void        wtg_set_auto_ack(int on);
+void        wtg_set_poll_limit(int n);
+int         wtg_set_allowed_updates(const char *csv);
+int         wtg_pending(void);
 void        wtg_set_retries(int n);
 int         wtg_get_retries(void);
 void        wtg_state_file(const char *path);
