@@ -34,15 +34,45 @@ static char g_inline_q[512] = {0};
 static int  g_is_pre = 0;
 static char g_pre_id[128] = {0};
 
-/* Inline keyboard builder */
-static char g_kb_json[4096] = {0};
-static int  g_kb_has_btn = 0;
-static int  g_kb_has_row = 0;
+/* Keyboard builders. A button or row is appended whole or not at all:
+   when it does not fit, the overflow flag is set and sending fails
+   instead of emitting truncated JSON. */
+#define WTG_KB_CAP 4096
+typedef struct {
+    char   json[WTG_KB_CAP];
+    size_t len;
+    int    has_btn;
+    int    has_row;
+    int    overflow;
+} KbBuilder;
+static KbBuilder g_kb;
+static KbBuilder g_rkb;
 
-/* Reply keyboard builder */
-static char g_rkb_json[4096] = {0};
-static int  g_rkb_has_btn = 0;
-static int  g_rkb_has_row = 0;
+static int kb_append(KbBuilder *b, const char *frag) {
+    size_t n = strlen(frag);
+    if (b->overflow || b->len + n + 1 > sizeof b->json) {
+        b->overflow = 1;
+        return 0;
+    }
+    memcpy(b->json + b->len, frag, n + 1);
+    b->len += n;
+    return 1;
+}
+
+static int kb_append_btn(KbBuilder *b, const char *btn) {
+    /* Reserve room for the closing "]]" the send path adds, so a builder
+       that accepted every button always fits the request body. */
+    size_t need = (b->has_row ? 0 : 1) + (b->has_btn ? 1 : 0) + strlen(btn) + 2;
+    if (b->overflow || b->len + need + 1 > sizeof b->json) {
+        b->overflow = 1;
+        return 0;
+    }
+    if (!b->has_row) { kb_append(b, "["); b->has_row = 1; }
+    if (b->has_btn) kb_append(b, ",");
+    kb_append(b, btn);
+    b->has_btn = 1;
+    return 1;
+}
 
 static int json_str(const char *json, const char *key, char *out, size_t out_sz);
 static long long json_int(const char *json, const char *key);
@@ -154,9 +184,9 @@ static int run_curl_file(const char *url, const char *field, const char *chat_id
     return ok;
 }
 
-static void json_escape(const char *src, char *dst, size_t dst_sz) {
-    size_t j = 0;
-    for (size_t i = 0; src && src[i] && j + 7 < dst_sz; i++) {
+static int json_escape(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0, i = 0;
+    for (; src && src[i] && j + 7 < dst_sz; i++) {
         unsigned char c = (unsigned char)src[i];
         if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
         else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
@@ -168,6 +198,7 @@ static void json_escape(const char *src, char *dst, size_t dst_sz) {
         else dst[j++] = (char)c;
     }
     dst[j] = '\0';
+    return src && src[i] != '\0';
 }
 
 static int json_str(const char *json, const char *key, char *out, size_t out_sz) {
@@ -328,11 +359,15 @@ int wtg_edit_caption(const char *chat_id, const char *msg_id, const char *captio
 
 int wtg_edit_kb(const char *chat_id, const char *msg_id) {
     if (!g_token[0] || !chat_id || !msg_id) return 0;
+    if (g_kb.overflow) {
+        snprintf(g_last_err, sizeof g_last_err, "inline keyboard does not fit the builder");
+        return 0;
+    }
     char url[512], body[8192], resp[1024];
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/editMessageReplyMarkup", g_token);
     snprintf(body, sizeof body,
              "{\"chat_id\":%s,\"message_id\":%s,\"reply_markup\":{\"inline_keyboard\":[%s%s]}}",
-             chat_id, msg_id, g_kb_json, g_kb_has_row ? "]" : "");
+             chat_id, msg_id, g_kb.json, g_kb.has_row ? "]" : "");
     return run_curl(url, body, resp, sizeof resp);
 }
 
@@ -777,61 +812,56 @@ int wtg_delete_reactions(const char *chat_id, const char *msg_id) {
 }
 
 void wtg_kb_clear(void) {
-    g_kb_json[0] = '\0';
-    g_kb_has_btn = 0;
-    g_kb_has_row = 0;
+    memset(&g_kb, 0, sizeof g_kb);
+}
+
+int wtg_kb_overflow(void) {
+    return g_kb.overflow || g_rkb.overflow;
 }
 
 void wtg_kb_add(const char *text, const char *cb_data) {
-    if (!text || !cb_data) return;
+    if (!text || !cb_data) { g_kb.overflow = 1; return; }
     char et[256], ec[256], btn[600];
-    json_escape(text, et, sizeof et);
-    json_escape(cb_data, ec, sizeof ec);
-    if (!g_kb_has_row) {
-        strcat(g_kb_json, "[");
-        g_kb_has_row = 1;
+    if (json_escape(text, et, sizeof et) || json_escape(cb_data, ec, sizeof ec)) {
+        g_kb.overflow = 1;
+        return;
     }
-    if (g_kb_has_btn) strcat(g_kb_json, ",");
     snprintf(btn, sizeof btn, "{\"text\":\"%s\",\"callback_data\":\"%s\"}", et, ec);
-    strncat(g_kb_json, btn, sizeof g_kb_json - strlen(g_kb_json) - 1);
-    g_kb_has_btn = 1;
+    kb_append_btn(&g_kb, btn);
 }
 
 void wtg_kb_add_url(const char *text, const char *url_str) {
-    if (!text || !url_str) return;
+    if (!text || !url_str) { g_kb.overflow = 1; return; }
     char et[256], eu[512], btn[800];
-    json_escape(text, et, sizeof et);
-    json_escape(url_str, eu, sizeof eu);
-    if (!g_kb_has_row) {
-        strcat(g_kb_json, "[");
-        g_kb_has_row = 1;
+    if (json_escape(text, et, sizeof et) || json_escape(url_str, eu, sizeof eu)) {
+        g_kb.overflow = 1;
+        return;
     }
-    if (g_kb_has_btn) strcat(g_kb_json, ",");
     snprintf(btn, sizeof btn, "{\"text\":\"%s\",\"url\":\"%s\"}", et, eu);
-    strncat(g_kb_json, btn, sizeof g_kb_json - strlen(g_kb_json) - 1);
-    g_kb_has_btn = 1;
+    kb_append_btn(&g_kb, btn);
 }
 
 void wtg_kb_row(void) {
-    if (g_kb_has_row) {
-        strncat(g_kb_json, "],[", sizeof g_kb_json - strlen(g_kb_json) - 1);
-        g_kb_has_btn = 0;
-    }
+    if (g_kb.has_row && kb_append(&g_kb, "],[")) g_kb.has_btn = 0;
 }
 
 int wtg_send_kb(const char *chat_id, const char *text) {
     if (!g_token[0] || !chat_id || !text) return 0;
+    if (g_kb.overflow) {
+        snprintf(g_last_err, sizeof g_last_err, "inline keyboard does not fit the builder");
+        return 0;
+    }
     char esc[2048], url[512], body[8192], resp[1024];
     json_escape(text, esc, sizeof esc);
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
     if (g_parse_mode[0]) {
         snprintf(body, sizeof body,
                  "{\"chat_id\":%s,\"text\":\"%s\",\"parse_mode\":\"%s\",\"reply_markup\":{\"inline_keyboard\":[%s%s]}}",
-                 chat_id, esc, g_parse_mode, g_kb_json, g_kb_has_row ? "]" : "");
+                 chat_id, esc, g_parse_mode, g_kb.json, g_kb.has_row ? "]" : "");
     } else {
         snprintf(body, sizeof body,
                  "{\"chat_id\":%s,\"text\":\"%s\",\"reply_markup\":{\"inline_keyboard\":[%s%s]}}",
-                 chat_id, esc, g_kb_json, g_kb_has_row ? "]" : "");
+                 chat_id, esc, g_kb.json, g_kb.has_row ? "]" : "");
     }
     return run_curl(url, body, resp, sizeof resp);
 }
@@ -850,40 +880,36 @@ int wtg_answer_callback(const char *text) {
 }
 
 void wtg_rkb_clear(void) {
-    g_rkb_json[0] = '\0';
-    g_rkb_has_btn = 0;
-    g_rkb_has_row = 0;
+    memset(&g_rkb, 0, sizeof g_rkb);
 }
 
 void wtg_rkb_add(const char *text) {
-    if (!text) return;
+    if (!text) { g_rkb.overflow = 1; return; }
     char et[256], btn[300];
-    json_escape(text, et, sizeof et);
-    if (!g_rkb_has_row) {
-        strcat(g_rkb_json, "[");
-        g_rkb_has_row = 1;
+    if (json_escape(text, et, sizeof et)) {
+        g_rkb.overflow = 1;
+        return;
     }
-    if (g_rkb_has_btn) strcat(g_rkb_json, ",");
     snprintf(btn, sizeof btn, "{\"text\":\"%s\"}", et);
-    strncat(g_rkb_json, btn, sizeof g_rkb_json - strlen(g_rkb_json) - 1);
-    g_rkb_has_btn = 1;
+    kb_append_btn(&g_rkb, btn);
 }
 
 void wtg_rkb_row(void) {
-    if (g_rkb_has_row) {
-        strncat(g_rkb_json, "],[", sizeof g_rkb_json - strlen(g_rkb_json) - 1);
-        g_rkb_has_btn = 0;
-    }
+    if (g_rkb.has_row && kb_append(&g_rkb, "],[")) g_rkb.has_btn = 0;
 }
 
 int wtg_send_rkb(const char *chat_id, const char *text) {
     if (!g_token[0] || !chat_id || !text) return 0;
+    if (g_rkb.overflow) {
+        snprintf(g_last_err, sizeof g_last_err, "reply keyboard does not fit the builder");
+        return 0;
+    }
     char esc[2048], url[512], body[8192], resp[1024];
     json_escape(text, esc, sizeof esc);
     snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
     snprintf(body, sizeof body,
              "{\"chat_id\":%s,\"text\":\"%s\",\"reply_markup\":{\"keyboard\":[%s%s],\"resize_keyboard\":true}}",
-             chat_id, esc, g_rkb_json, g_rkb_has_row ? "]" : "");
+             chat_id, esc, g_rkb.json, g_rkb.has_row ? "]" : "");
     return run_curl(url, body, resp, sizeof resp);
 }
 

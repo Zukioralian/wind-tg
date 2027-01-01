@@ -42,6 +42,27 @@ int main(void) {
     wtg_set_retries(5);
     CHECK(wtg_get_retries() == 5);
 
+    /* Keyboard builders stop at their bound instead of overflowing. */
+    wtg_kb_clear();
+    wtg_rkb_clear();
+    CHECK(wtg_kb_overflow() == 0);
+    char long_text[300];
+    memset(long_text, 'x', sizeof long_text - 1);
+    long_text[sizeof long_text - 1] = '\0';
+    for (int i = 0; i < 200; i++) {
+        wtg_kb_add(long_text, "cb");
+        wtg_kb_add_url("site", "https://example.com/");
+        wtg_kb_row();
+        wtg_rkb_add(long_text);
+        wtg_rkb_row();
+    }
+    CHECK(wtg_kb_overflow() == 1);
+    wtg_kb_clear();
+    wtg_rkb_clear();
+    CHECK(wtg_kb_overflow() == 0);
+    wtg_kb_add("ok", "cb:1");
+    CHECK(wtg_kb_overflow() == 0);
+
     if (fails) {
         fprintf(stderr, "%d checks failed\n", fails);
         return 1;

@@ -93,6 +93,7 @@ functions = [
   {name="wtg_send_video_note", symbol="wtg_send_video_note", params=["const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}]},
   {name="wtg_stop_poll", symbol="wtg_stop_poll", params=["const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}]},
   {name="wtg_delete_reactions", symbol="wtg_delete_reactions", params=["const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}]},
+  {name="wtg_kb_overflow", symbol="wtg_kb_overflow", params=[], result="int"},
   {name="wtg_kb_clear", symbol="wtg_kb_clear", params=[], result="void"},
   {name="wtg_kb_add", symbol="wtg_kb_add", params=["const char*", "const char*"], result="void", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}]},
   {name="wtg_kb_add_url", symbol="wtg_kb_add_url", params=["const char*", "const char*"], result="void", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}]},

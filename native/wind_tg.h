@@ -95,6 +95,7 @@ int         wtg_delete_reactions(const char *chat_id, const char *msg_id);
 
 /* Inline keyboard builder */
 void        wtg_kb_clear(void);
+int         wtg_kb_overflow(void);
 void        wtg_kb_add(const char *text, const char *cb_data);
 void        wtg_kb_add_url(const char *text, const char *url);
 void        wtg_kb_row(void);
