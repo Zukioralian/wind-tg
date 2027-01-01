@@ -10,14 +10,23 @@ use wind_tg
 
 - `wtg_init(token)` - задать токен бота.
 - `wtg_set_parse_mode(mode)` - режим разметки (`"HTML"`, `"Markdown"`, `""`).
-- `wtg_poll(timeout_sec) -> int` - получить следующее обновление (`1` если есть, `0` если пусто или запрос не удался; текст ошибки в `wtg_last_error()`).
+- `wtg_poll(timeout_sec) -> int` - получить следующее обновление (`1` если есть, `0` если пусто или запрос не удался; текст ошибки в `wtg_last_error()`). Один запрос забирает пачку обновлений (по умолчанию до 100), дальше `wtg_poll` отдаёт их из памяти по одному. Доставляются все типы обновлений, а не только сообщения.
+- `wtg_ack()` - подтвердить обработанные обновления. Пока подтверждения нет, сохранённый offset не двигается и после перезапуска обновления придут снова. Внутри одного процесса повторов нет: уже отданные обновления второй раз не запрашиваются.
+- `wtg_set_auto_ack(on)` - подтверждать каждое обновление сразу при получении, как раньше. По умолчанию выключено.
+- `wtg_set_poll_limit(n)` - размер пачки `getUpdates`, от 1 до 100.
+- `wtg_set_allowed_updates(csv) -> int` - фильтр типов через запятую, например `"message,callback_query"`. Пустая строка или NULL снимают фильтр. `0` значит, что в списке есть плохое имя типа.
+- `wtg_pending() -> int` - сколько обновлений уже забрано и ждёт в памяти.
 - `wtg_set_retries(n)` / `wtg_get_retries() -> int` - сколько раз повторять запрос при 429 (`retry_after`) и сетевых сбоях соединения (коды curl 6, 7, 28, 52, 56). По умолчанию 2, пауза берётся из `retry_after` или растёт как 1, 2, 4 секунды, максимум 60.
-- `wtg_state_file(path)` - включить сохранение offset в файл и сразу подгрузить его. Пустой путь или NULL - стандартное место: `$XDG_STATE_HOME/wind-tg/offset`, иначе `~/.local/state/wind-tg/offset`. После каждого удачного `wtg_poll` offset пишется туда, так что после перезапуска старые обновления не придут повторно.
+- `wtg_state_file(path)` - включить сохранение offset в файл и сразу подгрузить его. Пустой путь или NULL - стандартное место: `$XDG_STATE_HOME/wind-tg/offset`, иначе `~/.local/state/wind-tg/offset`. Offset пишется туда при `wtg_ack()` (или сразу при получении, если включён `wtg_set_auto_ack(1)`), так что после перезапуска подтверждённые обновления не придут повторно, а неподтверждённые придут.
 - `wtg_save_offset()`, `wtg_offset() -> int`, `wtg_offset_str() -> str`, `wtg_set_offset(n)` - ручное управление позицией опроса. Если позиция больше 2147483647, `wtg_offset()` возвращает `-1`. Для полного значения используй `wtg_offset_str()`.
 - `wtg_last_error() -> str` - текст последней ошибки API.
 - `wtg_get_me() -> str` - JSON с данными бота.
 
 ## Данные текущего обновления
+
+- `wtg_update_type() -> str` - тип обновления: `message`, `callback_query`, `poll_answer` и так далее. Если у обновления нет полезной нагрузки, тут `unknown`.
+- `wtg_update_raw() -> str` - всё обновление как JSON. Для типов, у которых нет отдельных геттеров, данные берутся отсюда.
+- `wtg_update_id() -> int` - `update_id` текущего обновления, `-1` при переполнении int.
 
 - `wtg_chat_id() -> str`, `wtg_user_id() -> str`, `wtg_msg_id() -> str`
 - `wtg_text() -> str`, `wtg_username() -> str`, `wtg_first_name() -> str`, `wtg_chat_type() -> str`
@@ -50,6 +59,7 @@ use wind_tg
 
 - Inline: `wtg_kb_clear()`, `wtg_kb_add(text, cb_data)`, `wtg_kb_add_url(text, url)`, `wtg_kb_row()`, `wtg_send_kb(chat_id, text)`, `wtg_reply_kb(text)`
 - Reply: `wtg_rkb_clear()`, `wtg_rkb_add(text)`, `wtg_rkb_row()`, `wtg_send_rkb(chat_id, text)`, `wtg_reply_kb_remove(chat_id, text)`
+- `wtg_kb_overflow() -> int` - `1`, если клавиатура не влезла в буфер сборщика и часть кнопок не добавилась. Отправка такой клавиатуры вернёт `0`, обрезанный JSON в запрос не уйдёт.
 
 ## Чат, опросы, топики и webhook
 
@@ -63,3 +73,9 @@ use wind_tg
 - `wtg_send_invoice(chat_id, title, desc, payload, provider_token, currency, amount_cents)`
 - `wtg_set_command(cmd, desc)`, `wtg_clear_commands()`
 - `wtg_set_webhook(url)`, `wtg_delete_webhook()`, `wtg_delete_webhook_pending(drop_pending)`, `wtg_get_webhook_info() -> str`
+
+## Заметки
+
+- `chat_id`, `msg_id`, `user_id` и `thread_id` передаются строками, но обязаны быть числами: в запрос они уходят как JSON-числа. Что-то вроде `"@channel"` или `"42, ..."` отклоняется до запроса, причина в `wtg_last_error()`.
+- curl запускается без shell. Токен и текст сообщений не попадают в аргументы процесса: адрес с токеном идёт в конфиг curl через отдельный дескриптор, тело запроса - в stdin.
+- Переменная `WIND_TG_API_BASE` заменяет `https://api.telegram.org` на другой адрес, например локальный Bot API сервер.
