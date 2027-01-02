@@ -1,0 +1,32 @@
+// Echo bot on long polling. Put a real token in place of the placeholder.
+use wind_tg
+
+func.echo_bot() {
+    wind_tg.wtg_init("123456:PUT-YOUR-TOKEN-HERE")
+    wind_tg.wtg_set_parse_mode("HTML")
+    wind_tg.wtg_state_file("")
+    console.print("polling, Ctrl-C stops")
+    int.running = 1
+    while running == 1 {
+        if wind_tg.wtg_poll(30) == 1 {
+            if wind_tg.wtg_update_type() == "message" {
+                str.text = wind_tg.wtg_text()
+                if text == "/start" {
+                    wind_tg.wtg_reply("Send me a text, an album command or a quote command.")
+                } else if text == "/album" {
+                    wind_tg.wtg_album_clear()
+                    wind_tg.wtg_album_add("photo", "https://example.com/one.jpg", "one")
+                    wind_tg.wtg_album_add("photo", "https://example.com/two.jpg", "two")
+                    wind_tg.wtg_album_send(wind_tg.wtg_chat_id())
+                } else if text.len > 0 {
+                    wind_tg.wtg_reply_quote(wind_tg.wtg_chat_id(),
+                                            wind_tg.wtg_msg_id(),
+                                            "echo", text)
+                }
+            }
+            wind_tg.wtg_ack()
+        }
+    }
+}
+
+echo_bot()

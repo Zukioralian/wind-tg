@@ -24,6 +24,7 @@ wind.lock: .build/package/wind.toml
 
 check: wind.lock
 	$(WIND) check check.wnd
+	for f in examples/*.wnd; do $(WIND) check $$f || exit 1; done
 
 .build/libwind_tg.a: .build/wind_tg.o
 	$(AR) rcs $@ $^

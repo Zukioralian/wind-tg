@@ -1,0 +1,27 @@
+// Webhook bot. Telegram talks HTTPS to a reverse proxy, the proxy
+// forwards plain HTTP to 127.0.0.1:8080 here. The secret token from
+// setWebhook is checked on every request.
+use wind_tg
+
+func.webhook_bot() {
+    wind_tg.wtg_init("123456:PUT-YOUR-TOKEN-HERE")
+    wind_tg.wtg_set_webhook_secret("https://example.com/hook", "change-me")
+    wind_tg.wtg_webhook_set_path("/hook")
+    console.print("listening on 127.0.0.1:8080/hook")
+    int.running = 1
+    while running == 1 {
+        int.r = wind_tg.wtg_webhook_wait(8080, "change-me", 60)
+        if r == 1 {
+            if wind_tg.wtg_update_type() == "message" {
+                wind_tg.wtg_reply("got: ${wind_tg.wtg_text()}")
+            }
+            wind_tg.wtg_ack()
+        } else if r == -1 {
+            console.print("webhook error: ${wind_tg.wtg_last_error()}")
+            running = 0
+        }
+    }
+    wind_tg.wtg_webhook_close()
+}
+
+webhook_bot()

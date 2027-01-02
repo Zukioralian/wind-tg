@@ -1,0 +1,15 @@
+// Check a WebApp initData string before trusting the user inside it.
+// In a real bot the string arrives from the WebApp page, for example
+// through an http.serve route in the same program.
+use wind_tg
+
+func.webapp_check(str.init_data) {
+    wind_tg.wtg_init("123456:PUT-YOUR-TOKEN-HERE")
+    if wind_tg.wtg_webapp_validate(init_data, 3600) == 1 {
+        console.print("user ${wind_tg.wtg_webapp_user_id(init_data)} is real")
+    } else {
+        console.print("bad initData, do not trust it")
+    }
+}
+
+webapp_check("auth_date=1&hash=00")
