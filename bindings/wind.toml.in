@@ -126,6 +126,9 @@ functions = [
   {name="wtg_reply_quote", symbol="wtg_reply_quote", params=["const char*", "const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}, {index=4, policy="borrow_cstr"}], threading="serialized"},
   {name="wtg_copy_quote", symbol="wtg_copy_quote", params=["const char*", "const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}, {index=4, policy="borrow_cstr"}], threading="serialized"},
   {name="wtg_forward_messages", symbol="wtg_forward_messages", params=["const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_webapp_validate", symbol="wtg_webapp_validate", params=["const char*", "int"], result="int", args=[{index=1, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_webapp_field", symbol="wtg_webapp_field", params=["const char*", "const char*"], result="const char*", result_policy="copy_cstr", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}], threading="main_only"},
+  {name="wtg_webapp_user_id", symbol="wtg_webapp_user_id", params=["const char*"], result="const char*", result_policy="copy_cstr", args=[{index=1, policy="borrow_cstr"}], threading="main_only"},
 ]
 
 [[native.providers]]

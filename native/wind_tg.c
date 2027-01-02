@@ -2376,3 +2376,188 @@ int wtg_forward_messages(const char *chat_id, const char *from_chat_id,
     free(body.s);
     return ok;
 }
+
+/* ---- WebApp initData -----------------------------------------------------
+   Telegram signs the WebApp initData query string with the bot token:
+   secret = HMAC_SHA256(key="WebAppData", message=token), then
+   hash = HMAC_SHA256(key=secret, message=data_check_string), where the
+   check string is every field except hash, sorted by key, joined with
+   newlines as key=value. Values are URL-decoded first. */
+
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/params.h>
+#include <time.h>
+
+static int hmac_sha256(const unsigned char *key, size_t key_len,
+                       const char *msg, unsigned char out[32]) {
+    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    if (!mac) return 0;
+    EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(mac);
+    char digest[] = "SHA256";
+    OSSL_PARAM params[2];
+    params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0);
+    params[1] = OSSL_PARAM_construct_end();
+    size_t out_len = 0;
+    int ok = ctx &&
+             EVP_MAC_init(ctx, key, key_len, params) == 1 &&
+             EVP_MAC_update(ctx, (const unsigned char *)msg, strlen(msg)) == 1 &&
+             EVP_MAC_final(ctx, out, &out_len, 32) == 1 && out_len == 32;
+    EVP_MAC_CTX_free(ctx);
+    EVP_MAC_free(mac);
+    return ok;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* URL-decode src[0..n) into a malloc'd string, NULL on a bad escape. */
+static char *url_decode(const char *src, size_t n) {
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (src[i] == '%') {
+            if (i + 2 >= n) { free(out); return NULL; }
+            int hi = hex_val(src[i + 1]), lo = hex_val(src[i + 2]);
+            if (hi < 0 || lo < 0) { free(out); return NULL; }
+            out[j++] = (char)(hi * 16 + lo);
+            i += 2;
+        } else if (src[i] == '+') {
+            out[j++] = ' ';
+        } else {
+            out[j++] = src[i];
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
+#define WTG_WEBAPP_MAX_FIELDS 32
+typedef struct { char *key; char *value; } WebAppField;
+
+static void webapp_fields_free(WebAppField *fields, int n) {
+    for (int i = 0; i < n; i++) {
+        free(fields[i].key);
+        free(fields[i].value);
+    }
+}
+
+static int webapp_parse(const char *init_data, WebAppField *fields) {
+    int n = 0;
+    const char *p = init_data;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strlen(p);
+        const char *eq = memchr(p, '=', len);
+        if (!eq || eq == p || n >= WTG_WEBAPP_MAX_FIELDS) {
+            webapp_fields_free(fields, n);
+            return -1;
+        }
+        fields[n].key = url_decode(p, (size_t)(eq - p));
+        fields[n].value = url_decode(eq + 1, len - (size_t)(eq - p) - 1);
+        if (!fields[n].key || !fields[n].value) {
+            free(fields[n].key);
+            free(fields[n].value);
+            webapp_fields_free(fields, n);
+            return -1;
+        }
+        n++;
+        p = amp ? amp + 1 : p + len;
+    }
+    return n;
+}
+
+static const char *webapp_get(WebAppField *fields, int n, const char *key) {
+    for (int i = 0; i < n; i++)
+        if (strcmp(fields[i].key, key) == 0) return fields[i].value;
+    return NULL;
+}
+
+static int field_cmp(const void *a, const void *b) {
+    return strcmp(((const WebAppField *)a)->key, ((const WebAppField *)b)->key);
+}
+
+/* 1 when the signature matches and, for max_age_sec > 0, auth_date is
+   not older than that many seconds. The token from wtg_init is used. */
+int wtg_webapp_validate(const char *init_data, int max_age_sec) {
+    if (!g_token[0] || !init_data || !init_data[0]) return 0;
+    WebAppField fields[WTG_WEBAPP_MAX_FIELDS];
+    int n = webapp_parse(init_data, fields);
+    if (n <= 0) return 0;
+    const char *hash = webapp_get(fields, n, "hash");
+    int ok = 0;
+    if (hash && strlen(hash) == 64) {
+        qsort(fields, (size_t)n, sizeof fields[0], field_cmp);
+        StrBuf check = {0};
+        int first = 1;
+        for (int i = 0; i < n; i++) {
+            if (strcmp(fields[i].key, "hash") == 0) continue;
+            if (!first) sb_str(&check, "\n");
+            sb_str(&check, fields[i].key);
+            sb_str(&check, "=");
+            sb_str(&check, fields[i].value);
+            first = 0;
+        }
+        unsigned char secret[32], mac[32];
+        if (!check.oom && check.s &&
+            hmac_sha256((const unsigned char *)"WebAppData", 10, g_token, secret) &&
+            hmac_sha256(secret, 32, check.s, mac)) {
+            static const char hexd[] = "0123456789abcdef";
+            unsigned diff = 0;
+            for (int i = 0; i < 32; i++) {
+                diff |= (unsigned)(hexd[mac[i] >> 4] ^ hash[i * 2]);
+                diff |= (unsigned)(hexd[mac[i] & 15] ^ hash[i * 2 + 1]);
+            }
+            ok = diff == 0;
+        }
+        free(check.s);
+    }
+    if (ok && max_age_sec > 0) {
+        const char *auth = webapp_get(fields, n, "auth_date");
+        long long auth_date = auth ? strtoll(auth, NULL, 10) : 0;
+        long long age = (long long)time(NULL) - auth_date;
+        if (auth_date <= 0 || age < -300 || age > max_age_sec) ok = 0;
+    }
+    webapp_fields_free(fields, n);
+    if (!ok)
+        snprintf(g_last_err, sizeof g_last_err, "webapp initData check failed");
+    return ok;
+}
+
+/* One decoded field of initData, "" when absent. Does not validate:
+   call wtg_webapp_validate first. */
+const char *wtg_webapp_field(const char *init_data, const char *key) {
+    static char *buf = NULL;
+    free(buf);
+    buf = NULL;
+    if (!init_data || !key) return "";
+    WebAppField fields[WTG_WEBAPP_MAX_FIELDS];
+    int n = webapp_parse(init_data, fields);
+    if (n <= 0) return "";
+    const char *value = webapp_get(fields, n, key);
+    buf = value ? strdup(value) : NULL;
+    webapp_fields_free(fields, n);
+    return buf ? buf : "";
+}
+
+/* The user id from the initData user object, "" when absent. */
+const char *wtg_webapp_user_id(const char *init_data) {
+    static char id[64];
+    id[0] = '\0';
+    const char *user = wtg_webapp_field(init_data, "user");
+    if (!user[0]) return id;
+    char *copy = strdup(user);
+    if (!copy) return id;
+    JVal doc, idv;
+    if (j_parse(copy, &doc) && j_obj_get(doc, "id", &idv)) {
+        long long v = j_as_int(idv);
+        if (v != 0) snprintf(id, sizeof id, "%lld", v);
+    }
+    free(copy);
+    return id;
+}

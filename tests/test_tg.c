@@ -73,6 +73,21 @@ int main(void) {
     CHECK(strcmp(wtg_get_chat("42;id"), "") == 0);
     CHECK(wtg_send_location("42", 1.0 / 0.0, 0.0) == 0);
 
+    /* WebApp initData: signature made with the token above. */
+    const char *init_data =
+        "auth_date=1798891038&query_id=AAE1"
+        "&user=%7B%22id%22%3A424242%2C%22first_name%22%3A%22A+B%22%7D"
+        "&hash=41c2825be9df8af43fdf07a38fd5fac5e1e70f7b366a64ed763482af8afbdad7";
+    CHECK(wtg_webapp_validate(init_data, 0) == 1);
+    CHECK(strcmp(wtg_webapp_user_id(init_data), "424242") == 0);
+    CHECK(strcmp(wtg_webapp_field(init_data, "query_id"), "AAE1") == 0);
+    CHECK(wtg_webapp_validate("auth_date=1798891038&hash=0000000000000000000000000000000000000000000000000000000000000000", 0) == 0);
+    const char *old_data =
+        "auth_date=1000000000&query_id=AAE1"
+        "&user=%7B%22id%22%3A424242%2C%22first_name%22%3A%22A+B%22%7D"
+        "&hash=bacfcebde1f201078a687e6c8e8d9ff867666511bce51a83270d4fc84079aa3b";
+    CHECK(wtg_webapp_validate(old_data, 3600) == 0);
+
     if (fails) {
         fprintf(stderr, "%d checks failed\n", fails);
         return 1;

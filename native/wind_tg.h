@@ -140,4 +140,8 @@ int         wtg_copy_quote(const char *chat_id, const char *from_chat_id,
 int         wtg_forward_messages(const char *chat_id, const char *from_chat_id,
                                  const char *msg_ids);
 
+int         wtg_webapp_validate(const char *init_data, int max_age_sec);
+const char *wtg_webapp_field(const char *init_data, const char *key);
+const char *wtg_webapp_user_id(const char *init_data);
+
 #endif
