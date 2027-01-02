@@ -16,7 +16,7 @@ use wind_tg
 - `wtg_set_poll_limit(n)` - размер пачки `getUpdates`, от 1 до 100.
 - `wtg_set_allowed_updates(csv) -> int` - фильтр типов через запятую, например `"message,callback_query"`. Пустая строка или NULL снимают фильтр. `0` значит, что в списке есть плохое имя типа.
 - `wtg_pending() -> int` - сколько обновлений уже забрано и ждёт в памяти.
-- `wtg_set_retries(n)` / `wtg_get_retries() -> int` - сколько раз повторять запрос при 429 (`retry_after`) и сетевых сбоях соединения (коды curl 6, 7, 28, 52, 56). По умолчанию 2, пауза берётся из `retry_after` или растёт как 1, 2, 4 секунды, максимум 60.
+- `wtg_set_retries(n)` / `wtg_get_retries() -> int` - сколько раз повторять запрос при 429 (`retry_after`) и сетевых сбоях соединения (коды libcurl 6, 7, 28, 52, 56). По умолчанию 2, пауза берётся из `retry_after` или растёт как 1, 2, 4 секунды, максимум 60.
 - `wtg_state_file(path)` - включить сохранение offset в файл и сразу подгрузить его. Пустой путь или NULL - стандартное место: `$XDG_STATE_HOME/wind-tg/offset`, иначе `~/.local/state/wind-tg/offset`. Offset пишется туда при `wtg_ack()` (или сразу при получении, если включён `wtg_set_auto_ack(1)`), так что после перезапуска подтверждённые обновления не придут повторно, а неподтверждённые придут.
 - `wtg_save_offset()`, `wtg_offset() -> int`, `wtg_offset_str() -> str`, `wtg_set_offset(n)` - ручное управление позицией опроса. Если позиция больше 2147483647, `wtg_offset()` возвращает `-1`. Для полного значения используй `wtg_offset_str()`.
 - `wtg_last_error() -> str` - текст последней ошибки API.
@@ -77,5 +77,29 @@ use wind_tg
 ## Заметки
 
 - `chat_id`, `msg_id`, `user_id` и `thread_id` передаются строками, но обязаны быть числами: в запрос они уходят как JSON-числа. Что-то вроде `"@channel"` или `"42, ..."` отклоняется до запроса, причина в `wtg_last_error()`.
-- curl запускается без shell. Токен и текст сообщений не попадают в аргументы процесса: адрес с токеном идёт в конфиг curl через отдельный дескриптор, тело запроса - в stdin.
+- Транспорт на libcurl, без дочерних процессов. Один handle живёт весь процесс, соединение переиспользуется между запросами. Токен и текст сообщений не попадают в аргументы процесса.
+- Потоки: в биндингах почти все функции объявлены `serialized`, их можно звать из worker-потоков Wind, вызовы выстроятся в очередь. Геттеры, возвращающие строки, объявлены `main_only`: Wind не разрешает `serialized` для `copy_cstr` результатов.
 - Переменная `WIND_TG_API_BASE` заменяет `https://api.telegram.org` на другой адрес, например локальный Bot API сервер.
+
+## Альбомы, редактирование медиа и цитаты
+
+- `wtg_album_clear()`, `wtg_album_add(type, media, caption) -> int`, `wtg_album_add_file(type, path, caption) -> int`, `wtg_album_count() -> int`, `wtg_album_send(chat_id) -> int` - альбом через `sendMediaGroup`, от 2 до 10 элементов. Тип: `photo`, `video`, `document`, `audio` или `animation`. Локальные файлы уходят частями того же multipart-запроса через `attach://`.
+- `wtg_edit_media(chat_id, msg_id, type, media, caption) -> int` и `wtg_edit_media_file(chat_id, msg_id, type, path, caption) -> int` - замена медиа в сообщении через `editMessageMedia`.
+- `wtg_reply_quote(chat_id, msg_id, text, quote) -> int` - ответ с цитатой части исходного сообщения.
+- `wtg_copy_quote(chat_id, from_chat_id, msg_id, quote) -> int` - копия сообщения с цитатой. У `forwardMessage` параметра цитаты в Bot API нет, поэтому тут `copyMessage` с `reply_parameters`.
+- `wtg_forward_messages(chat_id, from_chat_id, msg_ids) -> int` - пересылка нескольких сообщений одним запросом, `msg_ids` списком через запятую. Альбом при этом остаётся альбомом.
+
+## Webhook приёмник
+
+- `wtg_set_webhook_secret(url, secret) -> int` - `setWebhook` с секретным токеном.
+- `wtg_webhook_set_path(path)` - принимать только этот путь, пустая строка снимает проверку.
+- `wtg_webhook_wait(port, secret, timeout_sec) -> int` - ждать одно обновление. `1` значит обновление готово и геттеры заполнены как после `wtg_poll`, `0` значит таймаут, `-1` значит ошибка, текст в `wtg_last_error()`. Запрос с чужим секретом или путём получает `403`, ожидание продолжается.
+- `wtg_webhook_close()` - закрыть слушающий сокет.
+
+Слушает только `127.0.0.1`. Telegram ходит по публичному HTTPS, его терминирует обратный прокси и форвардит обычный HTTP на этот порт. Маршруты `http.serve` в Wind тело запроса и заголовки не отдают, поэтому приёмник нативный.
+
+## WebApp initData
+
+- `wtg_webapp_validate(init_data, max_age_sec) -> int` - проверка подписи HMAC-SHA256 по токену бота. При `max_age_sec` больше нуля `auth_date` не должен быть старше этого числа секунд.
+- `wtg_webapp_field(init_data, key) -> str` - одно раскодированное поле. Подпись не проверяет, сначала зови `wtg_webapp_validate`.
+- `wtg_webapp_user_id(init_data) -> str` - id пользователя из объекта `user`.
