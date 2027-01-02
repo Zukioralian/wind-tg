@@ -39,6 +39,9 @@ test: wind.lock .build/test_tg
 	$(WIND) run check.wnd
 	./.build/test_tg
 
+.build/webhook_client: tests/webhook_client.c .build/libwind_tg.a
+	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a $(LDFLAGS) $(LDLIBS) -o $@
+
 # Native tests only: no Wind toolchain, no network beyond 127.0.0.1.
 .build/transport_client: tests/transport_client.c .build/libwind_tg.a
 	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a $(LDFLAGS) $(LDLIBS) -o $@
@@ -46,10 +49,11 @@ test: wind.lock .build/test_tg
 .build/poll_client: tests/poll_client.c .build/libwind_tg.a
 	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a $(LDFLAGS) $(LDLIBS) -o $@
 
-test-native: .build/test_tg .build/transport_client .build/poll_client
+test-native: .build/test_tg .build/transport_client .build/poll_client .build/webhook_client
 	./.build/test_tg
 	python3 tests/test_transport.py ./.build/transport_client
 	python3 tests/test_poll.py ./.build/poll_client
+	python3 tests/test_webhook.py ./.build/webhook_client
 
 clean:
 	rm -rf .build wind.lock wind.lock.guard

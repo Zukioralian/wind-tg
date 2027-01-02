@@ -129,6 +129,10 @@ functions = [
   {name="wtg_webapp_validate", symbol="wtg_webapp_validate", params=["const char*", "int"], result="int", args=[{index=1, policy="borrow_cstr"}], threading="serialized"},
   {name="wtg_webapp_field", symbol="wtg_webapp_field", params=["const char*", "const char*"], result="const char*", result_policy="copy_cstr", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}], threading="main_only"},
   {name="wtg_webapp_user_id", symbol="wtg_webapp_user_id", params=["const char*"], result="const char*", result_policy="copy_cstr", args=[{index=1, policy="borrow_cstr"}], threading="main_only"},
+  {name="wtg_webhook_set_path", symbol="wtg_webhook_set_path", params=["const char*"], result="void", args=[{index=1, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_webhook_wait", symbol="wtg_webhook_wait", params=["int", "const char*", "int"], result="int", args=[{index=2, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_webhook_close", symbol="wtg_webhook_close", params=[], result="void", threading="serialized"},
+  {name="wtg_set_webhook_secret", symbol="wtg_set_webhook_secret", params=["const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}], threading="serialized"},
 ]
 
 [[native.providers]]

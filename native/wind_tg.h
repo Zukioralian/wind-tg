@@ -144,4 +144,9 @@ int         wtg_webapp_validate(const char *init_data, int max_age_sec);
 const char *wtg_webapp_field(const char *init_data, const char *key);
 const char *wtg_webapp_user_id(const char *init_data);
 
+void        wtg_webhook_set_path(const char *path);
+int         wtg_webhook_wait(int port, const char *secret, int timeout_sec);
+void        wtg_webhook_close(void);
+int         wtg_set_webhook_secret(const char *url, const char *secret);
+
 #endif

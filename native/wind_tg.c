@@ -962,6 +962,21 @@ static int run_curl_dyn(const char *url, const char *body, int max_time,
     }
 }
 
+/* Pop one queued update into the current-update globals. */
+static int deliver_next(void) {
+    char *raw = g_queue[g_queue_head++];
+    JVal upd;
+    if (!j_parse(raw, &upd)) {
+        free(raw);
+        return 0;
+    }
+    parse_update(upd);
+    free(raw);
+    if (g_update_id > g_last_delivered) g_last_delivered = g_update_id;
+    if (g_auto_ack) wtg_ack();
+    return 1;
+}
+
 int wtg_poll(int timeout_sec) {
     if (!g_token[0]) return 0;
     if (g_queue_head >= g_queue_len) {
@@ -998,17 +1013,7 @@ int wtg_poll(int timeout_sec) {
         }
         if (g_queue_head >= g_queue_len) return 0;
     }
-    char *raw = g_queue[g_queue_head++];
-    JVal upd;
-    if (!j_parse(raw, &upd)) {
-        free(raw);
-        return 0;
-    }
-    parse_update(upd);
-    free(raw);
-    if (g_update_id > g_last_delivered) g_last_delivered = g_update_id;
-    if (g_auto_ack) wtg_ack();
-    return 1;
+    return deliver_next();
 }
 
 const char *wtg_update_type(void) { return g_update_type; }
@@ -2560,4 +2565,213 @@ const char *wtg_webapp_user_id(const char *init_data) {
     }
     free(copy);
     return id;
+}
+
+/* ---- webhook receiver ----------------------------------------------------
+   Wind http.serve routes cannot read a request body or headers, so the
+   receiver lives here. It listens on 127.0.0.1: Telegram needs public
+   HTTPS, which a reverse proxy terminates before forwarding to this
+   port. The secret token header is checked when a secret is given.
+   One call waits for one update and fills the same getters as
+   wtg_poll, so handler code does not care how the update arrived. */
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <strings.h>
+#include <sys/socket.h>
+
+static int g_webhook_fd = -1;
+static int g_webhook_port = 0;
+static char g_webhook_path[256] = {0};
+
+void wtg_webhook_set_path(const char *path) {
+    if (path && path[0] == '/' && strlen(path) < sizeof g_webhook_path)
+        snprintf(g_webhook_path, sizeof g_webhook_path, "%s", path);
+    else
+        g_webhook_path[0] = '\0';
+}
+
+void wtg_webhook_close(void) {
+    if (g_webhook_fd >= 0) close(g_webhook_fd);
+    g_webhook_fd = -1;
+    g_webhook_port = 0;
+}
+
+static int webhook_listen(int port) {
+    if (g_webhook_fd >= 0 && g_webhook_port == port) return 1;
+    wtg_webhook_close();
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        listen(fd, 16) != 0) {
+        close(fd);
+        snprintf(g_last_err, sizeof g_last_err, "webhook listen failed: %s",
+                 strerror(errno));
+        return 0;
+    }
+    g_webhook_fd = fd;
+    g_webhook_port = port;
+    return 1;
+}
+
+static int send_all_fd(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (w > 0) { sent += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        return 0;
+    }
+    return 1;
+}
+
+static void webhook_reply(int fd, int code, const char *text) {
+    char resp[160];
+    int n = snprintf(resp, sizeof resp,
+                     "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+                     "Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                     code, text);
+    if (n > 0) send_all_fd(fd, resp, (size_t)n);
+}
+
+/* Header value in a malloc'd string, NULL when absent. Headers end at
+   the blank line; the search stays inside that block. */
+static char *header_value(const char *headers, const char *name) {
+    size_t name_len = strlen(name);
+    const char *p = strstr(headers, "\r\n");
+    if (!p) return NULL;
+    p += 2;
+    while (*p && strncmp(p, "\r\n", 2) != 0) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol) return NULL;
+        if ((size_t)(eol - p) > name_len && p[name_len] == ':' &&
+            strncasecmp(p, name, name_len) == 0) {
+            const char *v = p + name_len + 1;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            return strndup(v, (size_t)(eol - v));
+        }
+        p = eol + 2;
+    }
+    return NULL;
+}
+
+/* Wait up to timeout_sec for one webhook update on port.
+   Returns 1 with an update ready, 0 on timeout, -1 on error.
+   A request with a wrong secret or path gets 403 and the wait goes on
+   until the deadline. */
+int wtg_webhook_wait(int port, const char *secret, int timeout_sec) {
+    if (port <= 0 || port > 65535) return -1;
+    if (g_queue_head < g_queue_len) return deliver_next();
+    if (!webhook_listen(port)) return -1;
+    long long deadline = (long long)time(NULL) +
+                         (timeout_sec > 0 ? timeout_sec : 30);
+    for (;;) {
+        long long left = deadline - (long long)time(NULL);
+        if (left <= 0) return 0;
+        struct pollfd pfd = {g_webhook_fd, POLLIN, 0};
+        int r;
+        do { r = poll(&pfd, 1, (int)(left * 1000)); }
+        while (r < 0 && errno == EINTR);
+        if (r == 0) return 0;
+        if (r < 0) return -1;
+        int fd = accept(g_webhook_fd, NULL, NULL);
+        if (fd < 0) continue;
+        struct timeval tv = {10, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+        char *buf = NULL;
+        size_t len = 0, cap = 0;
+        size_t header_end = 0;
+        long content_length = -1;
+        int bad = 0;
+        while (!bad) {
+            if (len + 8192 + 1 > cap) {
+                size_t ncap = cap ? cap * 2 : 16384;
+                if (ncap > 1024 * 1024 + 16384) { bad = 1; break; }
+                char *q = realloc(buf, ncap);
+                if (!q) { bad = 1; break; }
+                buf = q;
+                cap = ncap;
+            }
+            ssize_t rd = recv(fd, buf + len, cap - len - 1, 0);
+            if (rd <= 0) { bad = 1; break; }
+            len += (size_t)rd;
+            buf[len] = '\0';
+            if (!header_end) {
+                char *end = strstr(buf, "\r\n\r\n");
+                if (!end) {
+                    if (len > 16384) bad = 1;
+                    continue;
+                }
+                header_end = (size_t)(end - buf) + 4;
+                char *cl = header_value(buf, "Content-Length");
+                content_length = cl ? strtol(cl, NULL, 10) : -1;
+                free(cl);
+                if (content_length < 0 || content_length > 1024 * 1024)
+                    bad = 1;
+            }
+            if (header_end && len >= header_end + (size_t)content_length)
+                break;
+        }
+        if (bad || !header_end) {
+            webhook_reply(fd, 400, "Bad Request");
+            close(fd);
+            free(buf);
+            continue;
+        }
+        char method[16] = {0}, path[512] = {0};
+        sscanf(buf, "%15s %511s", method, path);
+        char *given = header_value(buf, "X-Telegram-Bot-Api-Secret-Token");
+        int secret_ok = !secret || !secret[0] ||
+                        (given && strcmp(given, secret) == 0);
+        free(given);
+        int path_ok = !g_webhook_path[0] ||
+                      strcmp(path, g_webhook_path) == 0;
+        if (strcmp(method, "POST") != 0 || !secret_ok || !path_ok) {
+            webhook_reply(fd, 403, "Forbidden");
+            close(fd);
+            free(buf);
+            continue;
+        }
+        JVal upd;
+        const char *body = buf + header_end;
+        char *copy = strndup(body, (size_t)content_length);
+        int parsed = copy && j_parse(copy, &upd) && j_is(upd, '{');
+        if (!parsed || !queue_push(upd)) {
+            webhook_reply(fd, 400, "Bad Request");
+            close(fd);
+            free(copy);
+            free(buf);
+            continue;
+        }
+        free(copy);
+        free(buf);
+        webhook_reply(fd, 200, "OK");
+        close(fd);
+        return deliver_next();
+    }
+}
+
+int wtg_set_webhook_secret(const char *url, const char *secret) {
+    if (!g_token[0] || !url) return 0;
+    StrBuf body = {0};
+    sb_str(&body, "{\"url\":");
+    sb_json_str(&body, url);
+    if (secret && secret[0]) {
+        sb_str(&body, ",\"secret_token\":");
+        sb_json_str(&body, secret);
+    }
+    sb_str(&body, "}");
+    char req_url[512], resp[512];
+    snprintf(req_url, sizeof req_url,
+             "https://api.telegram.org/bot%s/setWebhook", g_token);
+    int ok = !body.oom && run_curl(req_url, body.s, resp, sizeof resp);
+    free(body.s);
+    return ok;
 }
