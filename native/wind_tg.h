@@ -122,4 +122,22 @@ const char *wtg_export_invite_link(const char *chat_id);
 int         wtg_promote_user(const char *chat_id, const char *user_id, int can_manage);
 int         wtg_get_updates_count(void);
 
+
+/* Media groups (albums), media editing, quotes */
+void        wtg_album_clear(void);
+int         wtg_album_count(void);
+int         wtg_album_add(const char *type, const char *media, const char *caption);
+int         wtg_album_add_file(const char *type, const char *path, const char *caption);
+int         wtg_album_send(const char *chat_id);
+int         wtg_edit_media(const char *chat_id, const char *msg_id,
+                           const char *type, const char *media, const char *caption);
+int         wtg_edit_media_file(const char *chat_id, const char *msg_id,
+                                const char *type, const char *path, const char *caption);
+int         wtg_reply_quote(const char *chat_id, const char *msg_id,
+                            const char *text, const char *quote);
+int         wtg_copy_quote(const char *chat_id, const char *from_chat_id,
+                           const char *msg_id, const char *quote);
+int         wtg_forward_messages(const char *chat_id, const char *from_chat_id,
+                                 const char *msg_ids);
+
 #endif

@@ -116,6 +116,16 @@ functions = [
   {name="wtg_export_invite_link", symbol="wtg_export_invite_link", params=["const char*"], result="const char*", result_policy="copy_cstr", args=[{index=1, policy="borrow_cstr"}], threading="main_only"},
   {name="wtg_promote_user", symbol="wtg_promote_user", params=["const char*", "const char*", "int"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}], threading="serialized"},
   {name="wtg_get_updates_count", symbol="wtg_get_updates_count", params=[], result="int", threading="serialized"},
+  {name="wtg_album_clear", symbol="wtg_album_clear", params=[], result="void", threading="serialized"},
+  {name="wtg_album_count", symbol="wtg_album_count", params=[], result="int", threading="serialized"},
+  {name="wtg_album_add", symbol="wtg_album_add", params=["const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_album_add_file", symbol="wtg_album_add_file", params=["const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_album_send", symbol="wtg_album_send", params=["const char*"], result="int", args=[{index=1, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_edit_media", symbol="wtg_edit_media", params=["const char*", "const char*", "const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}, {index=4, policy="borrow_cstr"}, {index=5, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_edit_media_file", symbol="wtg_edit_media_file", params=["const char*", "const char*", "const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}, {index=4, policy="borrow_cstr"}, {index=5, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_reply_quote", symbol="wtg_reply_quote", params=["const char*", "const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}, {index=4, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_copy_quote", symbol="wtg_copy_quote", params=["const char*", "const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}, {index=4, policy="borrow_cstr"}], threading="serialized"},
+  {name="wtg_forward_messages", symbol="wtg_forward_messages", params=["const char*", "const char*", "const char*"], result="int", args=[{index=1, policy="borrow_cstr"}, {index=2, policy="borrow_cstr"}, {index=3, policy="borrow_cstr"}], threading="serialized"},
 ]
 
 [[native.providers]]

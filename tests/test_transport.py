@@ -86,9 +86,27 @@ def main():
     photo_body = seen[1][2]
     assert b"PHOTOBYTES" in photo_body
     assert b"touch /tmp/wtg_pwned2" in photo_body
-    get_file = json.loads(seen[2][2])
+    assert paths[2].endswith("/sendMediaGroup"), paths
+    album_body = seen[2][2]
+    assert b"PHOTOBYTES" in album_body
+    assert b"attach://file0" in album_body and b"FILEID2" in album_body
+    assert b"first" in album_body and b"second" in album_body
+    assert paths[3].endswith("/editMessageMedia"), paths
+    edit = json.loads(seen[3][2])
+    assert edit["media"] == {"type": "video", "media": "VID1", "caption": "new cap"}, edit
+    assert paths[4].endswith("/sendMessage"), paths
+    quote = json.loads(seen[4][2])
+    assert quote["reply_parameters"] == {"message_id": 7, "quote": "quoted part"}, quote
+    assert paths[5].endswith("/forwardMessages"), paths
+    fwd = json.loads(seen[5][2])
+    assert fwd["message_ids"] == [10, 11, 12], fwd
+    assert paths[6].endswith("/copyMessage"), paths
+    copyq = json.loads(seen[6][2])
+    assert copyq["reply_parameters"]["quote"] == "quoted part", copyq
+    assert copyq["reply_parameters"]["chat_id"] == -100, copyq
+    get_file = json.loads(seen[7][2])
     assert get_file["file_id"] == "file';id", get_file
-    assert paths[3] == f"/file/bot{TOKEN}/photos/file_1.jpg", paths
+    assert paths[8] == f"/file/bot{TOKEN}/photos/file_1.jpg", paths
     print("transport checks passed")
 
 

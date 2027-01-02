@@ -2030,3 +2030,349 @@ int wtg_delete_webhook_pending(int drop_pending) {
     snprintf(body, sizeof body, "{\"drop_pending_updates\":%s}", drop_pending ? "true" : "false");
     return run_curl(url, body, resp, sizeof resp);
 }
+
+/* ---- media groups, media editing, quotes --------------------------------
+   An album is built item by item, then sent with one sendMediaGroup
+   call. Local files ride as attach:// parts of the same multipart
+   request. Bot API takes 2 to 10 items per album. */
+
+typedef struct { char *s; size_t len, cap; int oom; } StrBuf;
+
+static void sb_put(StrBuf *b, const char *frag, size_t n) {
+    if (b->oom) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 512;
+        while (cap < b->len + n + 1) cap *= 2;
+        char *q = realloc(b->s, cap);
+        if (!q) { b->oom = 1; return; }
+        b->s = q;
+        b->cap = cap;
+    }
+    memcpy(b->s + b->len, frag, n);
+    b->len += n;
+    b->s[b->len] = '\0';
+}
+
+static void sb_str(StrBuf *b, const char *frag) { sb_put(b, frag, strlen(frag)); }
+
+/* Append s as a quoted JSON string. */
+static void sb_json_str(StrBuf *b, const char *s) {
+    sb_str(b, "\"");
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        char tmp[8];
+        switch (*p) {
+            case '"':  sb_str(b, "\\\""); break;
+            case '\\': sb_str(b, "\\\\"); break;
+            case '\n': sb_str(b, "\\n"); break;
+            case '\r': sb_str(b, "\\r"); break;
+            case '\t': sb_str(b, "\\t"); break;
+            default:
+                if (*p < 0x20) {
+                    snprintf(tmp, sizeof tmp, "\\u%04x", *p);
+                    sb_str(b, tmp);
+                } else {
+                    sb_put(b, (const char *)p, 1);
+                }
+        }
+    }
+    sb_str(b, "\"");
+}
+
+static int media_type_ok(const char *type) {
+    static const char *types[] = {
+        "photo", "video", "document", "audio", "animation", NULL
+    };
+    if (!type) return 0;
+    for (int i = 0; types[i]; i++)
+        if (strcmp(type, types[i]) == 0) return 1;
+    return 0;
+}
+
+#define WTG_ALBUM_MAX 10
+typedef struct {
+    char type[16];
+    char *media;    /* file_id, URL, or local path when is_file */
+    char *caption;
+    int   is_file;
+} AlbumItem;
+static AlbumItem g_album[WTG_ALBUM_MAX];
+static int g_album_len = 0;
+
+void wtg_album_clear(void) {
+    for (int i = 0; i < g_album_len; i++) {
+        free(g_album[i].media);
+        free(g_album[i].caption);
+        g_album[i].media = g_album[i].caption = NULL;
+    }
+    g_album_len = 0;
+}
+
+int wtg_album_count(void) { return g_album_len; }
+
+static int album_add(const char *type, const char *media,
+                     const char *caption, int is_file) {
+    if (!media_type_ok(type) || !media || !media[0]) {
+        snprintf(g_last_err, sizeof g_last_err, "bad media type or empty media");
+        return 0;
+    }
+    if (g_album_len >= WTG_ALBUM_MAX) {
+        snprintf(g_last_err, sizeof g_last_err, "album holds at most 10 items");
+        return 0;
+    }
+    AlbumItem *it = &g_album[g_album_len];
+    snprintf(it->type, sizeof it->type, "%s", type);
+    it->media = strdup(media);
+    it->caption = caption && caption[0] ? strdup(caption) : NULL;
+    it->is_file = is_file;
+    if (!it->media || (caption && caption[0] && !it->caption)) {
+        free(it->media);
+        free(it->caption);
+        it->media = it->caption = NULL;
+        return 0;
+    }
+    g_album_len++;
+    return 1;
+}
+
+int wtg_album_add(const char *type, const char *media, const char *caption) {
+    return album_add(type, media, caption, 0);
+}
+
+int wtg_album_add_file(const char *type, const char *path, const char *caption) {
+    return album_add(type, path, caption, 1);
+}
+
+/* {"type":..,"media":..[,"caption":..][,"parse_mode":..]} for one item.
+   File items reference their multipart part as attach://fileN. */
+static void sb_media_obj(StrBuf *b, const AlbumItem *it, int index) {
+    sb_str(b, "{\"type\":");
+    sb_json_str(b, it->type);
+    sb_str(b, ",\"media\":");
+    if (it->is_file) {
+        char ref[32];
+        snprintf(ref, sizeof ref, "\"attach://file%d\"", index);
+        sb_str(b, ref);
+    } else {
+        sb_json_str(b, it->media);
+    }
+    if (it->caption) {
+        sb_str(b, ",\"caption\":");
+        sb_json_str(b, it->caption);
+        if (g_parse_mode[0]) {
+            sb_str(b, ",\"parse_mode\":");
+            sb_json_str(b, g_parse_mode);
+        }
+    }
+    sb_str(b, "}");
+}
+
+int wtg_album_send(const char *chat_id) {
+    if (!id_ok(chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
+    if (!g_token[0] || !chat_id) return 0;
+    if (g_album_len < 2) {
+        snprintf(g_last_err, sizeof g_last_err, "album needs 2 to 10 items");
+        return 0;
+    }
+    StrBuf media = {0};
+    sb_str(&media, "[");
+    for (int i = 0; i < g_album_len; i++) {
+        if (i) sb_str(&media, ",");
+        sb_media_obj(&media, &g_album[i], i);
+    }
+    sb_str(&media, "]");
+    if (media.oom) { free(media.s); return 0; }
+
+    char url[512], resp[2048];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMediaGroup", g_token);
+    int ok;
+    int any_file = 0;
+    for (int i = 0; i < g_album_len; i++) any_file |= g_album[i].is_file;
+    if (!any_file) {
+        StrBuf body = {0};
+        sb_str(&body, "{\"chat_id\":");
+        sb_str(&body, chat_id);
+        sb_str(&body, ",\"media\":");
+        sb_str(&body, media.s);
+        sb_str(&body, "}");
+        ok = !body.oom && run_curl(url, body.s, resp, sizeof resp);
+        free(body.s);
+    } else {
+        FormPart parts[2 + WTG_ALBUM_MAX];
+        char names[WTG_ALBUM_MAX][16];
+        size_t n = 0;
+        parts[n++] = (FormPart){"chat_id", chat_id, 0};
+        parts[n++] = (FormPart){"media", media.s, 0};
+        for (int i = 0; i < g_album_len; i++) {
+            if (!g_album[i].is_file) continue;
+            snprintf(names[i], sizeof names[i], "file%d", i);
+            parts[n++] = (FormPart){names[i], g_album[i].media, 1};
+        }
+        ok = run_curl_parts(url, parts, n, resp, sizeof resp);
+    }
+    free(media.s);
+    return ok;
+}
+
+static int edit_media(const char *chat_id, const char *msg_id,
+                      const char *type, const char *media,
+                      const char *caption, int is_file) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
+    if (!g_token[0] || !chat_id || !msg_id || !media_type_ok(type) || !media)
+        return 0;
+    AlbumItem it = {0};
+    snprintf(it.type, sizeof it.type, "%s", type);
+    it.media = (char *)media;
+    it.caption = (char *)(caption && caption[0] ? caption : NULL);
+    it.is_file = is_file;
+    StrBuf obj = {0};
+    sb_media_obj(&obj, &it, 0);
+    if (obj.oom) { free(obj.s); return 0; }
+
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/editMessageMedia", g_token);
+    int ok;
+    if (!is_file) {
+        StrBuf body = {0};
+        sb_str(&body, "{\"chat_id\":");
+        sb_str(&body, chat_id);
+        sb_str(&body, ",\"message_id\":");
+        sb_str(&body, msg_id);
+        sb_str(&body, ",\"media\":");
+        sb_str(&body, obj.s);
+        sb_str(&body, "}");
+        ok = !body.oom && run_curl(url, body.s, resp, sizeof resp);
+        free(body.s);
+    } else {
+        FormPart parts[4] = {
+            {"chat_id", chat_id, 0},
+            {"message_id", msg_id, 0},
+            {"media", obj.s, 0},
+            {"file0", media, 1},
+        };
+        ok = run_curl_parts(url, parts, 4, resp, sizeof resp);
+    }
+    free(obj.s);
+    return ok;
+}
+
+int wtg_edit_media(const char *chat_id, const char *msg_id,
+                   const char *type, const char *media, const char *caption) {
+    return edit_media(chat_id, msg_id, type, media, caption, 0);
+}
+
+int wtg_edit_media_file(const char *chat_id, const char *msg_id,
+                        const char *type, const char *path, const char *caption) {
+    return edit_media(chat_id, msg_id, type, path, caption, 1);
+}
+
+/* Reply quoting a part of the original message (reply_parameters.quote). */
+int wtg_reply_quote(const char *chat_id, const char *msg_id,
+                    const char *text, const char *quote) {
+    if (!id_ok(chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
+    if (!g_token[0] || !chat_id || !msg_id || !text || !quote) return 0;
+    StrBuf body = {0};
+    sb_str(&body, "{\"chat_id\":");
+    sb_str(&body, chat_id);
+    sb_str(&body, ",\"text\":");
+    sb_json_str(&body, text);
+    if (g_parse_mode[0]) {
+        sb_str(&body, ",\"parse_mode\":");
+        sb_json_str(&body, g_parse_mode);
+    }
+    sb_str(&body, ",\"reply_parameters\":{\"message_id\":");
+    sb_str(&body, msg_id);
+    sb_str(&body, ",\"quote\":");
+    sb_json_str(&body, quote);
+    sb_str(&body, "}}");
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/sendMessage", g_token);
+    int ok = !body.oom && run_curl(url, body.s, resp, sizeof resp);
+    free(body.s);
+    return ok;
+}
+
+/* forwardMessage has no quote parameter in Bot API. The quoted form is
+   copyMessage with reply_parameters pointing at the source message, so
+   the copy arrives attached to a quote of the original. */
+int wtg_copy_quote(const char *chat_id, const char *from_chat_id,
+                   const char *msg_id, const char *quote) {
+    if (!id_ok(chat_id) || !id_ok(from_chat_id) || !id_ok(msg_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
+    if (!g_token[0] || !chat_id || !from_chat_id || !msg_id || !quote) return 0;
+    StrBuf body = {0};
+    sb_str(&body, "{\"chat_id\":");
+    sb_str(&body, chat_id);
+    sb_str(&body, ",\"from_chat_id\":");
+    sb_str(&body, from_chat_id);
+    sb_str(&body, ",\"message_id\":");
+    sb_str(&body, msg_id);
+    sb_str(&body, ",\"reply_parameters\":{\"message_id\":");
+    sb_str(&body, msg_id);
+    sb_str(&body, ",\"chat_id\":");
+    sb_str(&body, from_chat_id);
+    sb_str(&body, ",\"quote\":");
+    sb_json_str(&body, quote);
+    sb_str(&body, "}}");
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/copyMessage", g_token);
+    int ok = !body.oom && run_curl(url, body.s, resp, sizeof resp);
+    free(body.s);
+    return ok;
+}
+
+/* Forward several messages at once (an album stays an album).
+   msg_ids is a comma-separated list, for example "10,11,12". */
+int wtg_forward_messages(const char *chat_id, const char *from_chat_id,
+                         const char *msg_ids) {
+    if (!id_ok(chat_id) || !id_ok(from_chat_id)) {
+        snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+        return 0;
+    }
+    if (!g_token[0] || !chat_id || !from_chat_id || !msg_ids) return 0;
+    StrBuf body = {0};
+    sb_str(&body, "{\"chat_id\":");
+    sb_str(&body, chat_id);
+    sb_str(&body, ",\"from_chat_id\":");
+    sb_str(&body, from_chat_id);
+    sb_str(&body, ",\"message_ids\":[");
+    int count = 0;
+    const char *p = msg_ids;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        const char *start = p;
+        if (*p == '-') p++;
+        while (*p >= '0' && *p <= '9') p++;
+        if (p == start || (*p && *p != ',' && *p != ' ') ||
+            (size_t)(p - start) > 19) {
+            free(body.s);
+            snprintf(g_last_err, sizeof g_last_err, "id is not a number");
+            return 0;
+        }
+        if (count) sb_str(&body, ",");
+        sb_put(&body, start, (size_t)(p - start));
+        count++;
+    }
+    if (!count) {
+        free(body.s);
+        snprintf(g_last_err, sizeof g_last_err, "no message ids");
+        return 0;
+    }
+    sb_str(&body, "]}");
+    char url[512], resp[1024];
+    snprintf(url, sizeof url, "https://api.telegram.org/bot%s/forwardMessages", g_token);
+    int ok = !body.oom && run_curl(url, body.s, resp, sizeof resp);
+    free(body.s);
+    return ok;
+}
