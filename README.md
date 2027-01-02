@@ -8,7 +8,7 @@
 
 Сборка для Linux x86_64 с glibc:
 
-- Wind 4.0.0 (`wind`, `wndpkg`), `bubblewrap`, `binutils`
+- Wind 4.1.0 (`wind`, `wndpkg`), `bubblewrap`, `binutils`
 - `gcc`, `make`, `curl`
 
 Проверка: `make test` (офлайн, без обращения к Telegram). Только нативные тесты, без тулчейна Wind: `make test-native`.
