@@ -122,3 +122,4 @@ functions = [
 target = "x86_64-linux-gnu"
 kind = "static"
 files = [{role="archive", path="lib/libwind_tg.a", sha256="@SHA256@"}]
+libraries = ["curl", "crypto", "m"]

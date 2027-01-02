@@ -5,12 +5,11 @@
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
-#include <signal.h>
+#include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 
@@ -99,59 +98,27 @@ static long long json_retry_after(const char *json);
 void wtg_save_offset(void);
 static void queue_clear(void);
 
-/* ---- curl transport ------------------------------------------------------
-   curl runs through fork/execvp, never through a shell. The URL (which
-   carries the bot token), form fields and the output path go into a curl
-   config passed on fd 3, and the JSON body goes on stdin, so neither the
-   token nor message text appears in the process argument list. */
+/* ---- libcurl transport ---------------------------------------------------
+   One easy handle lives for the whole process. curl_easy_reset() keeps
+   the connection cache, so requests to api.telegram.org reuse the TLS
+   connection (keep-alive) instead of paying a handshake per call.
+   Nothing goes through a shell or a child process: the token in the URL
+   and the message text stay inside this process. */
+
+typedef struct {
+    const char *name;   /* form field name */
+    const char *value;  /* text value, or file path when is_file */
+    int         is_file;
+} FormPart;
 
 typedef struct {
     const char *url;
-    const char *body;         /* JSON body on stdin, or NULL */
-    const char *form_field;   /* multipart file field name, or NULL */
-    const char *form_chat_id;
-    const char *form_path;
-    const char *form_caption; /* may be NULL */
+    const char *body;         /* JSON body, or NULL for GET */
+    const FormPart *parts;    /* multipart parts, or NULL */
+    size_t      nparts;
     const char *output_path;  /* download target, or NULL */
     int         max_time;
 } CurlReq;
-
-/* Growable string used for the curl config. */
-typedef struct { char *s; size_t len, cap; int oom; } StrBuf;
-
-static void sb_put(StrBuf *b, const char *frag, size_t n) {
-    if (b->oom) return;
-    if (b->len + n + 1 > b->cap) {
-        size_t cap = b->cap ? b->cap : 512;
-        while (cap < b->len + n + 1) cap *= 2;
-        char *q = realloc(b->s, cap);
-        if (!q) { b->oom = 1; return; }
-        b->s = q;
-        b->cap = cap;
-    }
-    memcpy(b->s + b->len, frag, n);
-    b->len += n;
-    b->s[b->len] = '\0';
-}
-
-static void sb_str(StrBuf *b, const char *frag) { sb_put(b, frag, strlen(frag)); }
-
-/* Append a curl config value: key = "value" with config escapes. */
-static void sb_config(StrBuf *b, const char *key, const char *value) {
-    sb_str(b, key);
-    sb_str(b, " = \"");
-    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
-        switch (*p) {
-            case '"':  sb_str(b, "\\\""); break;
-            case '\\': sb_str(b, "\\\\"); break;
-            case '\n': sb_str(b, "\\n"); break;
-            case '\r': sb_str(b, "\\r"); break;
-            case '\t': sb_str(b, "\\t"); break;
-            default:   sb_put(b, (const char *)p, 1); break;
-        }
-    }
-    sb_str(b, "\"\n");
-}
 
 /* WIND_TG_API_BASE replaces https://api.telegram.org, for a local Bot API
    server or tests. Returns a malloc'd URL, or NULL on a bad base. */
@@ -174,152 +141,110 @@ static char *rewrite_url(const char *url) {
     return out;
 }
 
-/* Feed the config and body pipes while draining stdout, so no pipe
-   buffer can deadlock against another. Closes the write ends. */
-static int pump_io(int cfg_fd, const char *cfg, size_t cfg_len,
-                   int body_fd, const char *body, size_t body_len,
-                   int out_fd, char *out, size_t out_sz,
-                   size_t *out_len, int *truncated) {
-    size_t cfg_sent = 0, body_sent = 0;
-    int cfg_open = cfg_fd >= 0, body_open = body_fd >= 0, out_open = 1;
-    if (cfg_open && cfg_len == 0) { close(cfg_fd); cfg_open = 0; }
-    if (body_open && body_len == 0) { close(body_fd); body_open = 0; }
-    while (cfg_open || body_open || out_open) {
-        struct pollfd pfds[3];
-        pfds[0].fd = cfg_open ? cfg_fd : -1;
-        pfds[0].events = POLLOUT; pfds[0].revents = 0;
-        pfds[1].fd = body_open ? body_fd : -1;
-        pfds[1].events = POLLOUT; pfds[1].revents = 0;
-        pfds[2].fd = out_open ? out_fd : -1;
-        pfds[2].events = POLLIN; pfds[2].revents = 0;
-        int r;
-        do { r = poll(pfds, 3, -1); } while (r < 0 && errno == EINTR);
-        if (r < 0) {
-            if (cfg_open) close(cfg_fd);
-            if (body_open) close(body_fd);
-            return 0;
-        }
-        struct { int idx, fd; const char *data; size_t len; size_t *sent; int *open; } ins[2] = {
-            {0, cfg_fd, cfg, cfg_len, &cfg_sent, &cfg_open},
-            {1, body_fd, body, body_len, &body_sent, &body_open},
-        };
-        for (int i = 0; i < 2; i++) {
-            if (!*ins[i].open) continue;
-            if (!(pfds[ins[i].idx].revents & (POLLOUT | POLLERR | POLLHUP))) continue;
-            ssize_t w = write(ins[i].fd, ins[i].data + *ins[i].sent,
-                              ins[i].len - *ins[i].sent);
-            if (w > 0) {
-                *ins[i].sent += (size_t)w;
-                if (*ins[i].sent >= ins[i].len) { close(ins[i].fd); *ins[i].open = 0; }
-            } else if (w < 0 && errno != EINTR && errno != EAGAIN) {
-                close(ins[i].fd);
-                *ins[i].open = 0;
-            }
-        }
-        if (out_open && (pfds[2].revents & (POLLIN | POLLERR | POLLHUP))) {
-            char chunk[8192];
-            ssize_t rd = read(out_fd, chunk, sizeof chunk);
-            if (rd > 0) {
-                size_t room = *out_len + 1 < out_sz ? out_sz - 1 - *out_len : 0;
-                size_t take = (size_t)rd < room ? (size_t)rd : room;
-                memcpy(out + *out_len, chunk, take);
-                *out_len += take;
-                if (take < (size_t)rd) *truncated = 1;
-            } else if (rd == 0 || (errno != EINTR && errno != EAGAIN)) {
-                out_open = 0;
-            }
-        }
+static CURL *g_curl = NULL;
+
+static CURL *curl_handle(void) {
+    if (!g_curl) {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return NULL;
+        g_curl = curl_easy_init();
     }
-    return 1;
+    if (g_curl) curl_easy_reset(g_curl); /* keeps live connections */
+    return g_curl;
 }
 
+typedef struct {
+    char  *out;
+    size_t out_sz;
+    size_t len;
+    int    truncated;
+    FILE  *file;
+} Sink;
+
+static size_t sink_write(char *data, size_t size, size_t nmemb, void *ctx_) {
+    Sink *sink = ctx_;
+    size_t n = size * nmemb;
+    if (sink->file) return fwrite(data, 1, n, sink->file);
+    size_t room = sink->len + 1 < sink->out_sz ? sink->out_sz - 1 - sink->len : 0;
+    size_t take = n < room ? n : room;
+    memcpy(sink->out + sink->len, data, take);
+    sink->len += take;
+    if (take < n) sink->truncated = 1;
+    return n; /* keep draining so the connection stays reusable */
+}
+
+/* status receives the CURLcode, or -2 when the response did not fit. */
 static int exec_curl_req(const CurlReq *req, char *out, size_t out_sz, int *status) {
     *status = -1;
     if (out_sz) out[0] = '\0';
     char *url = rewrite_url(req->url);
     if (!url) return 0;
+    CURL *curl = curl_handle();
+    if (!curl) { free(url); return 0; }
 
-    StrBuf cfg = {0};
-    sb_config(&cfg, "url", url);
+    Sink sink = {out, out_sz, 0, 0, NULL};
+    if (req->output_path) {
+        sink.file = fopen(req->output_path, "wb");
+        if (!sink.file) { free(url); return 0; }
+    }
+
+    struct curl_slist *headers = NULL;
+    curl_mime *mime = NULL;
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)(req->max_time > 0 ? req->max_time : 35));
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 0L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, sink_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+
+    if (req->parts) {
+        mime = curl_mime_init(curl);
+        if (!mime) goto fail;
+        for (size_t i = 0; i < req->nparts; i++) {
+            curl_mimepart *part = curl_mime_addpart(mime);
+            if (!part) goto fail;
+            curl_mime_name(part, req->parts[i].name);
+            if (req->parts[i].is_file)
+                curl_mime_filedata(part, req->parts[i].value);
+            else
+                curl_mime_data(part, req->parts[i].value, CURL_ZERO_TERMINATED);
+        }
+        curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
+    } else if (req->body) {
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req->body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE,
+                         (curl_off_t)strlen(req->body));
+    }
+
+    {
+        CURLcode rc = curl_easy_perform(curl);
+        *status = (int)rc;
+        if (sink.file && fclose(sink.file) != 0 && rc == CURLE_OK)
+            *status = (int)CURLE_WRITE_ERROR;
+        sink.file = NULL;
+        if (out_sz) out[sink.len] = '\0';
+        if (sink.truncated && *status == 0) *status = -2;
+    }
+    curl_slist_free_all(headers);
+    curl_mime_free(mime);
     free(url);
-    if (req->body) sb_config(&cfg, "header", "Content-Type: application/json");
-    if (req->form_field) {
-        char *field = NULL;
-        if (asprintf(&field, "chat_id=%s", req->form_chat_id) < 0) field = NULL;
-        if (field) { sb_config(&cfg, "form-string", field); free(field); }
-        if (asprintf(&field, "%s=@%s", req->form_field, req->form_path) < 0) field = NULL;
-        if (field) { sb_config(&cfg, "form", field); free(field); }
-        if (req->form_caption && req->form_caption[0]) {
-            if (asprintf(&field, "caption=%s", req->form_caption) < 0) field = NULL;
-            if (field) { sb_config(&cfg, "form-string", field); free(field); }
-        }
-    }
-    if (req->output_path) sb_config(&cfg, "output", req->output_path);
-    if (cfg.oom) { free(cfg.s); return 0; }
-
-    int cfg_pipe[2], out_pipe[2], body_pipe[2] = {-1, -1};
-    if (pipe(cfg_pipe) != 0 || pipe(out_pipe) != 0 ||
-        (req->body && pipe(body_pipe) != 0)) {
-        free(cfg.s);
-        return 0;
-    }
-    char max_time[16];
-    snprintf(max_time, sizeof max_time, "%d", req->max_time > 0 ? req->max_time : 35);
-    char *argv[] = {"curl", "-sS", "--max-time", max_time, "-K", "/dev/fd/3",
-                    req->body ? "--data-binary" : NULL,
-                    req->body ? "@-" : NULL, NULL};
-
-    pid_t pid = fork();
-    if (pid == 0) {
-        signal(SIGPIPE, SIG_DFL);
-        int cfg_fd = fcntl(cfg_pipe[0], F_DUPFD, 10);
-        if (cfg_fd < 0) _exit(127);
-        if (req->body) {
-            if (dup2(body_pipe[0], STDIN_FILENO) < 0) _exit(127);
-        } else {
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-        }
-        if (dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(127);
-        close(cfg_pipe[0]); close(cfg_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        if (body_pipe[0] >= 0) { close(body_pipe[0]); close(body_pipe[1]); }
-        if (dup2(cfg_fd, 3) < 0) _exit(127);
-        if (cfg_fd != 3) close(cfg_fd);
-        execvp("curl", argv);
-        _exit(127);
-    }
-    close(cfg_pipe[0]);
-    close(out_pipe[1]);
-    if (body_pipe[0] >= 0) close(body_pipe[0]);
-    if (pid < 0) {
-        close(cfg_pipe[1]);
-        close(out_pipe[0]);
-        if (body_pipe[1] >= 0) close(body_pipe[1]);
-        free(cfg.s);
-        return 0;
-    }
-
-    void (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);
-    size_t out_len = 0;
-    int truncated = 0;
-    pump_io(cfg_pipe[1], cfg.s, cfg.len,
-            body_pipe[1], req->body ? req->body : "",
-            req->body ? strlen(req->body) : 0,
-            out_pipe[0], out, out_sz, &out_len, &truncated);
-    free(cfg.s);
-    close(out_pipe[0]);
-    if (out_sz) out[out_len] = '\0';
-    signal(SIGPIPE, old_pipe);
-
-    int rc = 0;
-    pid_t w;
-    do { w = waitpid(pid, &rc, 0); } while (w < 0 && errno == EINTR);
-    if (w < 0) return 0;
-    if (WIFEXITED(rc)) *status = WEXITSTATUS(rc);
-    else *status = -1;
-    if (truncated && *status == 0) *status = -2;
     return *status == 0;
+fail:
+    if (sink.file) fclose(sink.file);
+    curl_slist_free_all(headers);
+    curl_mime_free(mime);
+    free(url);
+    return 0;
 }
 
 static int exec_curl(const char *url, const char *post_json, char *out,
@@ -351,14 +276,17 @@ static int run_curl_timeout(const char *url, const char *post_json,
         else if (status == -2)
             snprintf(g_last_err, sizeof g_last_err, "response does not fit the buffer");
         else if (!ok)
-            snprintf(g_last_err, sizeof g_last_err, "curl exited with %d", status);
+            snprintf(g_last_err, sizeof g_last_err, "curl error %d", status);
         else if (!g_last_err[0])
             snprintf(g_last_err, sizeof g_last_err, "invalid JSON in response");
 
         int retry_after = (int)json_retry_after(out);
         int retryable = error_code == 429 ||
-                        status == 6 || status == 7 || status == 28 ||
-                        status == 52 || status == 56;
+                        status == CURLE_COULDNT_RESOLVE_HOST ||
+                        status == CURLE_COULDNT_CONNECT ||
+                        status == CURLE_OPERATION_TIMEDOUT ||
+                        status == CURLE_GOT_NOTHING ||
+                        status == CURLE_RECV_ERROR;
         if (!retryable || attempt >= g_retries) return 0;
 
         int wait = retry_after > 0 ? retry_after : (1 << attempt);
@@ -371,21 +299,13 @@ static int run_curl(const char *url, const char *post_json, char *out, size_t ou
     return run_curl_timeout(url, post_json, out, out_sz, 35);
 }
 
-static int run_curl_file(const char *url, const char *field, const char *chat_id,
-                         const char *path, const char *caption, char *out, size_t out_sz) {
-    /* curl parses ';' and '"' inside a form file spec as parameters, so a
-       path containing them cannot be passed through safely. */
-    if (!path || strpbrk(path, ";\"\n\r")) {
-        snprintf(g_last_err, sizeof g_last_err, "file path contains a character curl cannot pass");
-        return 0;
-    }
+static int run_curl_parts(const char *url, const FormPart *parts, size_t nparts,
+                          char *out, size_t out_sz) {
     CurlReq req = {0};
     req.url = url;
-    req.form_field = field;
-    req.form_chat_id = chat_id;
-    req.form_path = path;
-    req.form_caption = caption;
-    req.max_time = 60;
+    req.parts = parts;
+    req.nparts = nparts;
+    req.max_time = 120;
     int status = 0;
     int ok = exec_curl_req(&req, out, out_sz, &status);
     if (ok && !json_ok(out)) {
@@ -398,8 +318,19 @@ static int run_curl_file(const char *url, const char *field, const char *chat_id
     else if (status == -2)
         snprintf(g_last_err, sizeof g_last_err, "response does not fit the buffer");
     else
-        snprintf(g_last_err, sizeof g_last_err, "curl exited with %d", status);
+        snprintf(g_last_err, sizeof g_last_err, "curl error %d", status);
     return ok;
+}
+
+static int run_curl_file(const char *url, const char *field, const char *chat_id,
+                         const char *path, const char *caption, char *out, size_t out_sz) {
+    FormPart parts[3] = {
+        {"chat_id", chat_id, 0},
+        {field, path, 1},
+        {"caption", caption, 0},
+    };
+    size_t n = (caption && caption[0]) ? 3 : 2;
+    return run_curl_parts(url, parts, n, out, out_sz);
 }
 
 static int json_escape(const char *src, char *dst, size_t dst_sz) {

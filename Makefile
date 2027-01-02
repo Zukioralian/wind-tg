@@ -1,6 +1,7 @@
 WIND ?= $(if $(wildcard ../bin/wind),../bin/wind,wind)
 WNDPKG ?= $(if $(wildcard ../bin/wndpkg),../bin/wndpkg,wndpkg)
 CFLAGS ?= -O2 -Wall -Wextra
+LDLIBS ?= -lcurl -lcrypto -lm
 
 .PHONY: all package check clean test test-native
 all: package
@@ -32,7 +33,7 @@ check: wind.lock
 	$(CC) $(CFLAGS) -c $< -o $@
 
 .build/test_tg: tests/test_tg.c .build/libwind_tg.a
-	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a -o $@
+	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a $(LDFLAGS) $(LDLIBS) -o $@
 
 test: wind.lock .build/test_tg
 	$(WIND) run check.wnd
@@ -40,10 +41,10 @@ test: wind.lock .build/test_tg
 
 # Native tests only: no Wind toolchain, no network beyond 127.0.0.1.
 .build/transport_client: tests/transport_client.c .build/libwind_tg.a
-	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a -o $@
+	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a $(LDFLAGS) $(LDLIBS) -o $@
 
 .build/poll_client: tests/poll_client.c .build/libwind_tg.a
-	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a -o $@
+	$(CC) $(CFLAGS) -Inative $< .build/libwind_tg.a $(LDFLAGS) $(LDLIBS) -o $@
 
 test-native: .build/test_tg .build/transport_client .build/poll_client
 	./.build/test_tg
