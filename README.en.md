@@ -8,7 +8,7 @@ A library for Telegram bots in Wind, through C FFI and `curl`.
 
 Builds for Linux x86_64 with glibc:
 
-- Wind 4.0.0 (`wind`, `wndpkg`), `bubblewrap`, `binutils`
+- Wind 4.1.0 (`wind`, `wndpkg`), `bubblewrap`, `binutils`
 - `gcc`, `make`, `curl`
 
 Check it with `make test`. The tests run offline and never talk to Telegram. For the native tests only, without the Wind toolchain, use `make test-native`.
